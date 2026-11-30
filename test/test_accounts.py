@@ -1330,6 +1330,39 @@ class TestPacingBudget:
         fresh_week = ledger["accounts"]["team-2"][-1]
         assert (fresh_week["share"], pace.burned) == pytest.approx((100.0 * 0.75 / 7, 5.0 + 2.0))
 
+    @staticmethod
+    def _reset_early(rows=()):
+        """A Codex week due to end today, reset early at 0.39 of the day and used 46 points since.
+        Returns the ledger, the pace, and when the reset happened."""
+        old_reset = MIDNIGHT + 0.6 * DAY
+        reset_at = MIDNIGHT + 0.39 * DAY
+        readings = [(0.3, 70.0, old_reset), (0.35, 71.0, old_reset)]
+        readings += [(at, pct, reset_at + 7 * DAY) for at, pct in [(0.4, 0.0), (0.42, 9.0), (0.45, 44.0), (0.46, 46.0)]]
+        ledger = None
+        for at, pct, resets_at in readings:
+            codex = {"label": "codex:team-1", "seven_day": pct, "seven_day_resets_at": resets_at, "stale": False}
+            ledger, pace = advance(ledger, [codex, *rows], MIDNIGHT + at * DAY)
+        return ledger, pace, reset_at
+
+    def test_a_week_reset_early_counts_its_burn_from_the_reset(self):
+        ledger, pace, reset_at = self._reset_early()
+
+        fresh_week = ledger["accounts"]["codex:team-1"][-1]
+        assert (fresh_week["from"], pace.burned) == pytest.approx((reset_at, 1.0 + 46.0), abs=1e-3)
+
+    def test_a_week_reset_early_stops_leading_once_its_burn_passes_its_share(self):
+        _, pace, _ = self._reset_early([paced_row("team-2", 40.0, MIDNIGHT + 3 * DAY)])
+
+        assert min(pace.standing, key=pace.lead_order) == "team-2"
+
+    def test_a_reset_time_that_moves_within_poll_jitter_is_the_same_week(self):
+        reset = MIDNIGHT + 3 * DAY
+        ledger, _ = advance(None, [paced_row("team-1", 70.0, reset)], MIDNIGHT)
+
+        ledger, _ = advance(ledger, [paced_row("team-1", 69.0, reset + 1800)], MIDNIGHT + 0.1 * DAY)
+
+        assert len(ledger["accounts"]["team-1"]) == 1
+
     def test_pacing_first_read_mid_day_budgets_only_the_rest_of_the_day(self):
         _, pace = advance(
             None, [paced_row("team-1", 30.0, MIDNIGHT + 7 * DAY)], MIDNIGHT + 0.75 * DAY
@@ -1617,7 +1650,7 @@ class TestPacedRouting:
 
     def test_an_unstarted_codex_week_brings_todays_part_of_a_full_week_from_its_first_reading(self):
         first = MIDNIGHT + 0.25 * DAY
-        later = first + 3600
+        later = first + 3 * 3600
         row = {"label": "codex:team-1", "seven_day": 0.0, "stale": False}
         ledger, _ = advance(None, [{**row, "seven_day_resets_at": first + 7 * DAY}], first)
 
