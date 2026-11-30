@@ -2463,6 +2463,10 @@ PACING_LOCK_PATH = HOME / ".accounts" / "pacing.lock"
 HOME_ZONE = "America/Los_Angeles"
 # A Codex account's key in the pool: a Claude label holds no colon, so the two never collide.
 CODEX_POOL_PREFIX = "codex:"
+WEEK_S = 7 * 24 * 3600.0
+# A weekly reset time that moves later by more than this, with use dropping, is a week reset early.
+# Polls move it by about a second; an early reset moves it by however long the week had run.
+EARLY_RESET_MIN_S = 3600.0
 
 
 @dataclass(frozen=True)
@@ -2639,7 +2643,12 @@ def advance_pacing(ledger: dict | None, rows: list[dict], now: float, zone) -> t
             # The week turned over today: a fresh allowance, counted from the moment it began.
             windows.append(_paced_window(windows[-1]["resets_at"], 0.0, pct, resets_at, day_end))
         elif now < windows[-1]["resets_at"]:
-            windows[-1]["last_pct"] = max(windows[-1]["last_pct"], pct)
+            last = windows[-1]
+            if resets_at > last["resets_at"] + EARLY_RESET_MIN_S and pct < last["last_pct"]:
+                # The week was reset early, as a banked reset does: a fresh allowance from that moment.
+                windows.append(_paced_window(resets_at - WEEK_S, 0.0, pct, resets_at, day_end))
+            else:
+                last["last_pct"] = max(last["last_pct"], pct)
         counted.append(label)
     standing = {
         label: (
