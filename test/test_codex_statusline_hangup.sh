@@ -35,6 +35,8 @@ inner_session() { tmux ls -F '#{session_name}' 2>/dev/null | grep '^codex-status
 has_inner() { [ -n "$(inner_session)" ]; }
 no_inner() { [ -z "$(inner_session)" ]; }
 outer_gone() { ! tmux -L outer has-session -t =wrapper 2>/dev/null; }
+# The wrapper creates its session, then attaches; a detach before the client exists has no target.
+has_client() { [ -n "$(tmux list-clients -t "=$(inner_session)" 2>/dev/null)" ]; }
 
 # The wrapper gets a real terminal from an outer tmux server; killing that server hangs it up.
 start_wrapper() {
@@ -48,6 +50,7 @@ tmux -L outer kill-server
 until_true 10 no_inner || fail "a hung-up terminal left the Codex session running"
 
 start_wrapper
+until_true 10 has_client || fail "the wrapper never attached to its Codex session"
 tmux detach-client -s "=$(inner_session)"
 until_true 10 outer_gone || fail "the wrapper did not exit after a detach"
 has_inner || fail "a deliberate detach ended the Codex session"
