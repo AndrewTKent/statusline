@@ -240,53 +240,48 @@ board_output=$(render_with_boards)
 session_row=$(grep -n '^ *session ' <<< "$board_output" | cut -d: -f1)
 weekly_row=$(grep -n '^ *weekly ' <<< "$board_output" | cut -d: -f1)
 [ -n "$session_row" ] && [ "$session_row" -lt "$weekly_row" ] || { printf 'the 5-hour row is not above the weekly row\n' >&2; exit 1; }
-board_order=$(awk '/^■ devbox ·/{on=1; next} on && /^· Team-/{printf "%s ", $2}' <<< "$board_output")
+board_order=$(awk '/^■ devbox /{on=1; next} on && /^· Team-/{printf "%s ", $2}' <<< "$board_output")
 [ "$board_order" = "Team-1 Team-2 Team-10 " ] || { printf 'board accounts are not in natural name order: %s\n' "$board_order" >&2; exit 1; }
-remote_ultra_line=$(awk '/^■ devbox ·/{on=1; next} on && /^· Ultra /{$1 = $1; print}' <<< "$board_output")
+remote_ultra_line=$(awk '/^■ devbox /{on=1; next} on && /^· Ultra /{$1 = $1; print}' <<< "$board_output")
 [ "$remote_ultra_line" = "· Ultra 9% — —" ] || { printf 'a remote account with no 5-hour window did not leave its 5h cells blank: %s\n' "$remote_ultra_line" >&2; exit 1; }
 codex_line=$(awk '/-codex/{$1 = $1; print}' <<< "$board_output")
 [ "$codex_line" = "· Seat-1-codex — — 37% — 3d" ] || { printf 'the Codex row is not its label, dashed 5h, week and weekly reset: %s\n' "$codex_line" >&2; exit 1; }
 
-# A board whose machine paces accounts says how today's pooled budget stands on its header line, never
-# as a row of its table; a board that does not pace renders its headers exactly as before.
+# A remote machine's line carries the board's column names, then its age: bold name, dim rest.
 colored_board=$(KEEP_COLORS=1 render_with_boards)
-grep -qxF $'\033[1m\033[38;2;220;220;220m■ devbox\033[0m \033[38;2;220;220;220m· 0s ago\033[0m' <<< "$(sed 's/^ *//' <<< "$colored_board")" ||
-    { printf 'a board without pacing changed its header:\n%s\n' "$colored_board" >&2; exit 1; }
-grep -qE $'^ *\033\\[38;2;220;220;220m  acct[ a-z0-9]*reset\033\\[0m$' <<< "$colored_board" ||
-    { printf 'a local board without pacing changed its column header:\n%s\n' "$colored_board" >&2; exit 1; }
+grep -qxF $'\033[1m\033[38;2;220;220;220m■ devbox\033[0m\033[38;2;220;220;220m         5h   reset   week   fable   reset · 0s ago\033[0m' <<< "$(sed 's/^ *//' <<< "$colored_board")" ||
+    { printf 'a remote machine line did not carry the column names before its age:\n%s\n' "$colored_board" >&2; exit 1; }
+# An unnamed local machine has no line to carry them, so its rows keep a header line of their own.
+grep -qE $'^ *\033\\[38;2;220;220;220m  acct +5h +reset +week +fable +reset\033\\[0m$' <<< "$colored_board" ||
+    { printf 'an unnamed local board beside remote boards lost its column header:\n%s\n' "$colored_board" >&2; exit 1; }
 set_pacing() {  # $1: snapshot file; $2: a jq object for .pacing, or "null" to remove it
     jq --argjson pacing "$2" 'if $pacing == null then del(.pacing) else .pacing = $pacing end' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
 }
-# A spent budget opens again at the next local midnight; the header names the day it was spent, the day before that.
-paced_zone="${STATUSLINE_TZ:-${TZ:-America/Los_Angeles}}"
-paced_day=$(TZ="$paced_zone" date -d "@$NOW" '+%b %-d' 2>/dev/null || TZ="$paced_zone" date -r "$NOW" '+%b %-d')
-paced_until=$(python3 -c 'import sys; from datetime import datetime, timedelta; from zoneinfo import ZoneInfo; zone = ZoneInfo(sys.argv[2]); day = datetime.fromtimestamp(int(sys.argv[1]), zone).date() + timedelta(days=1); print(int(datetime(day.year, day.month, day.day, tzinfo=zone).timestamp()))' "$NOW" "$paced_zone")
+name_color_of() {  # $1: colored render; $2: row label — the colour code its name is drawn in
+    grep -oE "· "$'\033'"\\[[0-9;]*m$2( |"$'\033'")" <<< "$(sed $'s/\033\\[0m//g' <<< "$1")" | head -1 | sed -E 's/^· //; s/'"$2"'.*$//'
+}
+GREEN=$'\033[38;2;0;175;80m'; RED=$'\033[38;2;255;85;85m'; WHITE=$'\033[38;2;220;220;220m'
+# A paced pool shows only as its accounts' name colours: green can take work, red cannot.
 set_pacing "$REMOTE_ROOT_DIR/devbox/statusline-snapshot.json" \
-    '{"patterns":["sol-team-*"],"budget":15.17,"burned":9,"closed":false,"since":0,"until":0,"problem":null}'
+    '{"patterns":["team-*"],"budget":15.17,"burned":9,"closed":false,"since":0,"until":0,"problem":null,"takes_work":{"team-1":true,"team-2":false,"seat-1-codex":true}}'
 set_pacing "$TEST_HOME/.accounts/statusline-snapshot.json" \
-    "{\"patterns\":[\"work\"],\"budget\":19.5,\"burned\":20.1,\"closed\":true,\"since\":0,\"until\":$paced_until,\"problem\":null}"
+    '{"patterns":["work","personal"],"budget":19.5,"burned":3,"closed":false,"since":0,"until":0,"problem":null,"takes_work":{"work":false,"personal":true}}'
 paced_output=$(render_with_boards)
-grep -qxF "■ devbox · 0s ago · team 9.0/15.2 today" <<< "$paced_output" ||
-    { printf 'a board with budget left did not say its burn against it, by the short name, on its header:\n%s\n' "$paced_output" >&2; exit 1; }
-[ "$(wc -l <<< "$paced_output")" -eq "$(wc -l <<< "$board_output")" ] ||
-    { printf 'pacing added a line to the boards:\n%s\n' "$paced_output" >&2; exit 1; }
-grep -qE "^ +acct .*reset · work spent ${paced_day}\$" <<< "$paced_output" ||
-    { printf 'an unnamed local board with its budget spent did not name the day it was spent on its column header:\n%s\n' "$paced_output" >&2; exit 1; }
+colored_paced=$(KEEP_COLORS=1 render_with_boards)
+[ "$(name_color_of "$colored_paced" Team-1)" = "$GREEN" ] && [ "$(name_color_of "$colored_paced" Seat-1-codex)" = "$GREEN" ] ||
+    { printf 'a paced account that can take work is not green:\n%s\n' "$colored_paced" >&2; exit 1; }
+[ "$(name_color_of "$colored_paced" Team-2)" = "$RED" ] ||
+    { printf 'a paced account that cannot take work is not red while its pool-mates stay green:\n%s\n' "$colored_paced" >&2; exit 1; }
+[ "$(name_color_of "$colored_paced" Ultra)" = "$WHITE" ] && [ "$(name_color_of "$colored_paced" General)" = "$WHITE" ] ||
+    { printf 'an account outside the pool changed its name colour:\n%s\n' "$colored_paced" >&2; exit 1; }
+[ "$(name_color_of "$colored_paced" Personal)" = "$WHITE" ] ||
+    { printf 'a stale paced row claimed a colour its figures are too old to back:\n%s\n' "$colored_paced" >&2; exit 1; }
+[ "$paced_output" = "$board_output" ] ||
+    { printf 'a working pace still wrote text on the board:\n%s\n' "$paced_output" >&2; exit 1; }
 set_pacing "$REMOTE_ROOT_DIR/devbox/statusline-snapshot.json" \
-    '{"patterns":["team-*"],"budget":0,"burned":0,"closed":false,"since":0,"until":0,"problem":"no fresh weekly figure for team-1"}'
-grep -qxF "■ devbox · 0s ago · not pacing: no fresh weekly figure for team-1" <<< "$(render_with_boards)" ||
-    { printf 'a board that cannot pace did not say why on its header\n' >&2; exit 1; }
-for written in '"team-*","max-*"' '"sol-team-?-*"'; do
-    set_pacing "$REMOTE_ROOT_DIR/devbox/statusline-snapshot.json" \
-        "{\"patterns\":[$written],\"budget\":2,\"burned\":1,\"closed\":false,\"since\":0,\"until\":0,\"problem\":null}"
-    grep -qF "■ devbox · 0s ago · $(tr -d '"' <<< "${written/,/ }") " <<< "$(render_with_boards)" ||
-        { printf 'paced patterns with no one clean short name did not read as written: %s\n' "$written" >&2; exit 1; }
-done
-printf 'LOCAL_MACHINE_NAME="laptop"\n' >> "$TEST_HOME/.claude/statusline.conf"
-named_paced_output=$(render_with_boards)
-[[ "$named_paced_output" == *$'\n■ laptop · work '* && "$named_paced_output" != *"reset · work"* ]] ||
-    { printf 'a named local board did not carry its pacing on its own header:\n%s\n' "$named_paced_output" >&2; exit 1; }
-sed -i.bak '/^LOCAL_MACHINE_NAME=/d' "$TEST_HOME/.claude/statusline.conf" && rm -f "$TEST_HOME/.claude/statusline.conf.bak"
+    '{"patterns":["team-*"],"budget":0,"burned":0,"closed":false,"since":0,"until":0,"problem":"no fresh weekly figure for team-1","takes_work":{}}'
+grep -qE "^■ devbox .* · not pacing: no fresh weekly figure for team-1\$" <<< "$(render_with_boards)" ||
+    { printf 'a board that cannot pace did not say why at the end of its machine line\n' >&2; exit 1; }
 set_pacing "$REMOTE_ROOT_DIR/devbox/statusline-snapshot.json" null
 set_pacing "$TEST_HOME/.accounts/statusline-snapshot.json" null
 
@@ -295,7 +290,7 @@ mkdir -p "$REMOTE_ROOT_DIR/alpha"
 printf '{"version":1,"generated_at":%s,"health":{"last_success_at":%s,"error":null},"accounts":{}}\n' "$NOW" "$NOW" > "$REMOTE_ROOT_DIR/alpha/statusline-snapshot.json"
 printf '{"name":"alpha","fetched_at":%s,"attempted_at":%s,"error":null,"up":true,"probe":null}\n' "$NOW" "$NOW" > "$REMOTE_ROOT_DIR/alpha/meta.json"
 printf 'REMOTE_ACCOUNT_BOARDS="devbox:devbox alpha:alpha"\n' >> "$TEST_HOME/.claude/statusline.conf"
-board_names=$(awk '/^■ (devbox|alpha) ·/{printf "%s ", $2}' <<< "$(render_with_boards)")
+board_names=$(awk '/^■ (devbox|alpha) /{printf "%s ", $2}' <<< "$(render_with_boards)")
 [ "$board_names" = "devbox alpha " ] || { printf 'boards are not in REMOTE_ACCOUNT_BOARDS order: %s\n' "$board_names" >&2; exit 1; }
 sed -i.bak '/^REMOTE_ACCOUNT_BOARDS=/d' "$TEST_HOME/.claude/statusline.conf" && rm -f "$TEST_HOME/.claude/statusline.conf.bak"
 rm -rf "$REMOTE_ROOT_DIR/alpha"
@@ -504,7 +499,7 @@ jq '.jobs |= (del(."held-job-on-a-devbox") | with_entries(if .key == "prompt-job
     "$REMOTE_ROOT_DIR/devbox/jobs.json" > "$prompt_root/devbox/jobs.json"
 [[ "$(render_with_boards "$prompt_root")" =~ demo-job\ {13}running ]] || { printf "a prompt job's name did not widen the job column\n" >&2; exit 1; }
 board_table_line=$(printf '%s\n' "$board_output" | grep -n 'Work' | head -1 | cut -d: -f1)
-board_header_line=$(printf '%s\n' "$board_output" | grep -n 'devbox · ' | head -1 | cut -d: -f1)
+board_header_line=$(printf '%s\n' "$board_output" | grep -n '■ devbox ' | head -1 | cut -d: -f1)
 [ "$board_header_line" -gt "$board_table_line" ] || { printf 'the board block did not render under the local table\n' >&2; exit 1; }
 
 printf 'LOCAL_MACHINE_NAME="laptop"\n' >> "$TEST_HOME/.claude/statusline.conf"
@@ -512,25 +507,62 @@ named_output=$(render_with_boards)
 [[ "$named_output" == *'■ laptop'* ]] || { printf 'LOCAL_MACHINE_NAME did not render a header\n' >&2; exit 1; }
 local_header_line=$(printf '%s\n' "$named_output" | grep -n '■ laptop' | head -1 | cut -d: -f1)
 named_table_line=$(printf '%s\n' "$named_output" | grep -n 'Work' | head -1 | cut -d: -f1)
-named_board_header_line=$(printf '%s\n' "$named_output" | grep -n 'devbox · ' | head -1 | cut -d: -f1)
+named_board_header_line=$(printf '%s\n' "$named_output" | grep -n '■ devbox ' | head -1 | cut -d: -f1)
 [ "$local_header_line" -lt "$named_table_line" ] || { printf 'the local-machine header did not render above the local table\n' >&2; exit 1; }
 [ "$named_table_line" -lt "$named_board_header_line" ] || { printf 'the remote board no longer renders under the local table once named\n' >&2; exit 1; }
+grep -qE '^ *■ laptop +5h +reset +week +fable +reset$' <<< "$named_output" ||
+    { printf 'the local machine line did not carry the column names:\n%s\n' "$named_output" >&2; exit 1; }
+[[ "$named_output" != *"acct"* ]] || { printf 'a named local machine still drew a column header line:\n%s\n' "$named_output" >&2; exit 1; }
 sed -i.bak '/^LOCAL_MACHINE_NAME=/d' "$TEST_HOME/.claude/statusline.conf" && rm -f "$TEST_HOME/.claude/statusline.conf.bak"
 
+right_edge() {  # $1: a line; $2: text in it — the column its last character sits in
+    # The markers are one column wide but more than one byte, which a C locale would count.
+    local line="${1/■/#}" before
+    line="${line/·/#}"
+    before="${line%%"$2"*}"
+    printf '%s' "$(( ${#before} + ${#2} ))"
+}
+# A machine name longer than every account name widens the name column for every line.
+printf 'LOCAL_MACHINE_NAME="workstation-under-desk"\n' >> "$TEST_HOME/.claude/statusline.conf"
+long_local_output=$(render_with_boards)
+long_local_line=$(grep '■ workstation-under-desk ' <<< "$long_local_output")
+long_general_row=$(grep '· General ' <<< "$long_local_output")
+[ "$(right_edge "$long_local_line" week)" -eq "$(right_edge "$long_general_row" 24%)" ] ||
+    { printf 'a long local machine name pushed its column names off the rows beneath:\n%s\n' "$long_local_output" >&2; exit 1; }
+sed -i.bak '/^LOCAL_MACHINE_NAME=/d' "$TEST_HOME/.claude/statusline.conf" && rm -f "$TEST_HOME/.claude/statusline.conf.bak"
+long_root="$SANDBOX/remote-long"
+mkdir -p "$long_root"
+cp -R "$REMOTE_ROOT_DIR/devbox" "$long_root/workstation-under-desk"
+rm -f "$long_root/workstation-under-desk/jobs.json"
+long_remote_output=$(render_with_boards "$long_root")
+long_remote_line=$(grep '■ workstation-under-desk ' <<< "$long_remote_output")
+long_team_row=$(grep '· Team-2 ' <<< "$long_remote_output")
+[ "$(right_edge "$long_remote_line" week)" -eq "$(right_edge "$long_team_row" 35%)" ] ||
+    { printf 'a long remote machine name pushed its column names off the rows beneath:\n%s\n' "$long_remote_output" >&2; exit 1; }
+
 write_board_meta "$(( NOW - 3600 ))" true
+set_pacing "$REMOTE_ROOT_DIR/devbox/statusline-snapshot.json" \
+    '{"patterns":["team-*"],"budget":15.17,"burned":9,"closed":false,"since":0,"until":0,"problem":null,"takes_work":{"team-1":true}}'
 stale_board_output=$(render_with_boards)
-[[ "$stale_board_output" == *"devbox · 1h ago"* ]] || { printf 'a stale board did not render its age\n' >&2; exit 1; }
+[[ "$stale_board_output" == *"reset · 1h ago"* ]] || { printf 'a stale board did not render its age\n' >&2; exit 1; }
 [[ "$stale_board_output" == *"· Team-1 "*"8%"* ]] || { printf 'a stale board zeroed its last numbers\n' >&2; exit 1; }
+[ "$(name_color_of "$(KEEP_COLORS=1 render_with_boards)" Team-1)" = "$WHITE" ] ||
+    { printf 'a board too old to trust still coloured a paced name\n' >&2; exit 1; }
+set_pacing "$REMOTE_ROOT_DIR/devbox/statusline-snapshot.json" null
+
+write_board_meta 0 true
+no_data_output=$(render_with_boards)
+grep -qE '^ *■ devbox · no data$' <<< "$no_data_output" || { printf 'a board with no data changed its line:\n%s\n' "$no_data_output" >&2; exit 1; }
 
 write_board_meta "$NOW" false
 stopped_board_output=$(render_with_boards)
-[[ "$stopped_board_output" == *"devbox · stopped"* ]] || { printf 'a stopped board did not say so\n' >&2; exit 1; }
+grep -qE '^ *■ devbox · stopped$' <<< "$stopped_board_output" || { printf 'a stopped board changed its line:\n%s\n' "$stopped_board_output" >&2; exit 1; }
 [[ "$stopped_board_output" != *"· Team-1 "* ]] || { printf 'a stopped board still rendered rows\n' >&2; exit 1; }
 [[ "$stopped_board_output" != *"demo-job"* ]] || { printf 'a stopped board still rendered its jobs\n' >&2; exit 1; }
 
 write_board_meta "$NOW" null '"auth"'
 auth_board_output=$(render_with_boards)
-[[ "$auth_board_output" == *"devbox · login expired"* ]] || { printf 'a board whose up-check login expired did not say so\n' >&2; exit 1; }
+[[ "$auth_board_output" == *"reset · login expired"* ]] || { printf 'a board whose up-check login expired did not say so\n' >&2; exit 1; }
 rm -f "$REMOTE_ROOT_DIR/devbox/jobs.json"
 
 mkdir -p "$SANDBOX/empty-remote"

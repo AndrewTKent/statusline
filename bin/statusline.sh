@@ -963,38 +963,31 @@ remote_epoch_relative() {
     remote_age_text "$delta"
 }
 
-# The pacing a board's snapshot carries when its machine sets ACCOUNTS_PACED, as a suffix for the
-# board's dim header: today's pooled burn against its budget, or the day a spent budget was spent.
-# The paced set reads as one short name (sol-team-* → team) when every pattern reduces to it.
-# Nothing prints for a snapshot without it.
-pacing_state() {
-    local file="$1" patterns budget burned closed until problem name="" pattern short
-    local -a pattern_list
-    IFS=$'\037' read -r patterns budget burned closed until problem < <(jq -r '
-        .pacing // empty
-        | [(.patterns // [] | join(" ")), (.budget // 0), (.burned // 0), (.closed // false), (.until // 0), (.problem // "")]
-        | map(tostring) | join("\u001f")
-    ' "$file" 2>/dev/null)
-    [ -n "$patterns" ] || return 0
+# Why a board's machine is not pacing, as a suffix for its machine line. A working pace shows
+# only in the colour of its accounts' names (paced_name_color); nothing prints for it.
+pacing_problem() {
+    local problem
+    problem=$(jq -r '.pacing.problem // empty' "$1" 2>/dev/null)
     if [ -n "$problem" ]; then
         printf '%s' " · ${yellow}not pacing: ${problem}${reset}${dim}"
-        return 0
     fi
-    read -ra pattern_list <<< "$patterns"
-    for pattern in "${pattern_list[@]}"; do
-        short="${pattern#sol-}"; short="${short%-\*}"
-        case "$short" in ''|*[*?[]*) name="$patterns"; break ;; esac
-        [ -z "$name" ] || [ "$name" = "$short" ] || { name="$patterns"; break; }
-        name="$short"
-    done
-    if [ "$closed" = "true" ]; then
-        # until is the local midnight the budget opens again, so the second before it is the day it was spent.
-        printf '%s' " · ${yellow}${name} spent $(fmt_epoch "$(( until - 1 ))" "%b %-d")${reset}${dim}"
-    else
-        printf -v budget '%.1f' "$budget" 2>/dev/null
-        printf -v burned '%.1f' "$burned" 2>/dev/null
-        printf '%s' " · ${name} ${burned}/${budget} today"
-    fi
+}
+
+# Today's pool on a board's snapshot, one `<label>=<true|false>` line per member: whether the
+# router would give it work now. Empty while the machine is not pacing.
+paced_pool() {
+    jq -r '.pacing.takes_work // {} | to_entries[] | "\(.key)=\(.value)"' "$1" 2>/dev/null
+}
+
+# The colour of a row's name: green for a pool member that can take work, red for one that
+# cannot, DEFAULT for an account outside the pool.
+paced_name_color() {
+    local pool="$1" label="$2" default="$3"
+    case $'\n'"$pool"$'\n' in
+        *$'\n'"$label=true"$'\n'*) printf '%s' "$green" ;;
+        *$'\n'"$label=false"$'\n'*) printf '%s' "$red" ;;
+        *) printf '%s' "$default" ;;
+    esac
 }
 
 # Jobs shown: running, or finished recently enough to still be news.
@@ -1079,6 +1072,8 @@ remote_board_labels() {
     while IFS= read -r board_dir; do board_dirs+=( "$board_dir" ); done < <(remote_board_dirs "$root")
     for board_dir in "${board_dirs[@]}"; do
         [ -d "$board_dir" ] || continue
+        board_dir="${board_dir%/}"
+        printf '%s\n' "${board_dir##*/}"
         jq -r '(.accounts // {}) | keys[]' \
             "$board_dir/statusline-snapshot.json" 2>/dev/null
         remote_job_slugs "$board_dir" "$now_epoch"
@@ -1205,13 +1200,14 @@ remote_board_lines() {
     local board_dir board_name fetched_at board_error board_up board_probe board_state age fresh
     local rows codex_rows row_label row_five row_five_stale row_five_reset row_seven row_fable row_fable_reset row_expired
     local cx_label cx_week cx_week_reset cx_error
-    local pad_name five_color seven_color fable_color suffix
+    local pad_name five_color seven_color fable_color name_color suffix columns pool
     _rb_ralign() {
         local value="$1" width="$2" padding
         padding=$(( width - ${#value} ))
         [ "$padding" -lt 0 ] && padding=0
         printf '%*s%s' "$padding" '' "$value"
     }
+    columns=" $(_rb_ralign "5h" 4)  $(_rb_ralign "reset" 6)   $(_rb_ralign "week" 4)   $(_rb_ralign "fable" 5)  $(_rb_ralign "reset" 6)"
     local -a board_dirs
     board_dirs=()
     while IFS= read -r board_dir; do board_dirs+=( "$board_dir" ); done < <(remote_board_dirs "$root")
@@ -1243,7 +1239,12 @@ remote_board_lines() {
         { [ -n "$board_error" ] || [ "$age" -gt "$max_age" ]; } && fresh=false
         suffix=""
         [ -n "$board_error" ] && suffix=" · ${board_error}"
-        printf '%b\n' "${bold}${white}■ ${board_name}${reset} ${dim}· ${board_state}$(remote_age_text "$age") ago$(pacing_state "$board_dir/statusline-snapshot.json")${suffix}${reset}"
+        # The column names ride the machine line, in place of a header line of their own.
+        printf -v pad_name '%*s' "$(( name_width - ${#board_name} ))" ''
+        printf '%b\n' "${bold}${white}■ ${board_name}${reset}${dim}${pad_name}${columns} · ${board_state}$(remote_age_text "$age") ago$(pacing_problem "$board_dir/statusline-snapshot.json")${suffix}${reset}"
+        # Names say nothing about a board too old to trust.
+        pool=""
+        $fresh && pool=$(paced_pool "$board_dir/statusline-snapshot.json")
         rows=$(jq -r '
             (.accounts // {}) | to_entries
             | sort_by(.key | ascii_downcase | [scan("[0-9]+|[^0-9]+") | tonumber? // .]) | .[] |
@@ -1270,13 +1271,14 @@ remote_board_lines() {
                 [ "$row_seven" != "—" ] && seven_color=$(color_for_pct "${row_seven%\%}")
                 [ "$row_fable" != "—" ] && fable_color=$(color_for_pct "${row_fable%\%}")
             fi
+            name_color=$(paced_name_color "$pool" "$row_label" "$dim")
             # The header above already names the board; rows read like local ones.
             row_label="$(printf '%s' "${row_label:0:1}" | tr '[:lower:]' '[:upper:]')${row_label:1}"
             printf -v pad_name '%-*s' "$name_width" "$row_label"
             suffix=""
             [ "$row_expired" = "true" ] && suffix=" ${red}⚠ needs reauth${reset}"
             [ "$row_expired" = "canceled" ] && suffix=" ${red}⚠ plan canceled${reset}"
-            printf '%b\n' "${dim}·${reset} ${dim}${pad_name}${reset} ${five_color}$(_rb_ralign "$row_five" 4)${reset}  ${dim}$(_rb_ralign "$row_five_reset" 6)${reset}   ${seven_color}$(_rb_ralign "$row_seven" 4)${reset}   ${fable_color}$(_rb_ralign "$row_fable" 5)${reset}  ${dim}$(_rb_ralign "$row_fable_reset" 6)${reset}${suffix}"
+            printf '%b\n' "${dim}·${reset} ${name_color}${pad_name}${reset} ${five_color}$(_rb_ralign "$row_five" 4)${reset}  ${dim}$(_rb_ralign "$row_five_reset" 6)${reset}   ${seven_color}$(_rb_ralign "$row_seven" 4)${reset}   ${fable_color}$(_rb_ralign "$row_fable" 5)${reset}  ${dim}$(_rb_ralign "$row_fable_reset" 6)${reset}${suffix}"
         done <<< "$rows"
         # The board shows the box's whole account set, Codex included. Codex has no
         # 5h window: its 5h columns stay dashes even if one is ever reported.
@@ -1293,11 +1295,12 @@ remote_board_lines() {
             cx_week_reset=$(remote_epoch_relative "$cx_week_reset")
             seven_color="$dim"
             $fresh && [ "$cx_week" != "—" ] && seven_color=$(color_for_pct "${cx_week%\%}")
+            name_color=$(paced_name_color "$pool" "${cx_label}-codex" "$dim")
             cx_label="$(printf '%s' "${cx_label:0:1}" | tr '[:lower:]' '[:upper:]')${cx_label:1}-codex"
             printf -v pad_name '%-*s' "$name_width" "$cx_label"
             suffix=""
             [ -n "$cx_error" ] && suffix=" ${dim}~ ${cx_error}${reset}"
-            printf '%b\n' "${dim}·${reset} ${dim}${pad_name}${reset} ${dim}$(_rb_ralign "—" 4)${reset}  ${dim}$(_rb_ralign "—" 6)${reset}   ${seven_color}$(_rb_ralign "$cx_week" 4)${reset}   ${dim}$(_rb_ralign "—" 5)${reset}  ${dim}$(_rb_ralign "$cx_week_reset" 6)${reset}${suffix}"
+            printf '%b\n' "${dim}·${reset} ${name_color}${pad_name}${reset} ${dim}$(_rb_ralign "—" 4)${reset}  ${dim}$(_rb_ralign "—" 6)${reset}   ${seven_color}$(_rb_ralign "$cx_week" 4)${reset}   ${dim}$(_rb_ralign "—" 5)${reset}  ${dim}$(_rb_ralign "$cx_week_reset" 6)${reset}${suffix}"
         done <<< "$codex_rows"
         remote_job_lines "$board_dir" "$name_width" "$fresh" "$now_epoch"
     done
@@ -1692,6 +1695,7 @@ render_shared_account_snapshot() {
         local row_scoped_reset row_scoped_stale row_scoped_pending row_expired row_leases marker
         local name_width=9 remote_label remote_line
         local remote_root="${REMOTE_BOARDS_DIR:-$HOME/.accounts/remote}"
+        [ "${#LOCAL_MACHINE_NAME}" -gt "$name_width" ] && name_width=${#LOCAL_MACHINE_NAME}
         while IFS= read -r remote_label; do
             [ -z "$remote_label" ] && continue
             [ "${#remote_label}" -gt "$name_width" ] && name_width=${#remote_label}
@@ -1722,14 +1726,18 @@ render_shared_account_snapshot() {
             [ "$padding" -lt 0 ] && padding=0
             printf '%*s%s' "$padding" '' "$value"
         }
-        local header_account board_header local_pacing header_pacing=""
-        printf -v header_account '%-*s' "$name_width" "acct"
-        board_header="  ${header_account} $(_shared_ralign "5h" 4)  $(_shared_ralign "reset" 6)   $(_shared_ralign "week" 4)   $(_shared_ralign "$board_scoped_label" 5)  $(_shared_ralign "reset" 6)"
-        # This machine's pacing reads on its own header; with no machine name, on the column header above its rows.
-        local_pacing=$(pacing_state "$snapshot_file")
-        [ -z "${LOCAL_MACHINE_NAME:-}" ] && header_pacing="$local_pacing"
-        _shared_emit "${dim}%s%b${reset}" "$board_header" "$header_pacing"
-        [ -n "${LOCAL_MACHINE_NAME:-}" ] && _shared_emit "${bold}${white}■ %s${reset}%b" "$LOCAL_MACHINE_NAME" "${local_pacing:+${dim}${local_pacing}${reset}}"
+        local board_columns name_padding local_pacing local_pool=""
+        board_columns=" $(_shared_ralign "5h" 4)  $(_shared_ralign "reset" 6)   $(_shared_ralign "week" 4)   $(_shared_ralign "$board_scoped_label" 5)  $(_shared_ralign "reset" 6)"
+        local_pacing=$(pacing_problem "$snapshot_file")
+        $snapshot_stale || local_pool=$(paced_pool "$snapshot_file")
+        # The column names ride this machine's line; with no machine name, a header line of their own.
+        if [ -n "${LOCAL_MACHINE_NAME:-}" ]; then
+            printf -v name_padding '%*s' "$(( name_width - ${#LOCAL_MACHINE_NAME} ))" ''
+            _shared_emit "${bold}${white}■ %s${reset}${dim}%s%s%b${reset}" "$LOCAL_MACHINE_NAME" "$name_padding" "$board_columns" "$local_pacing"
+        else
+            printf -v name_padding '%-*s' "$name_width" "acct"
+            _shared_emit "${dim}  %s%s%b${reset}" "$name_padding" "$board_columns" "$local_pacing"
+        fi
         while IFS=$'\037' read -r row_label row_five row_five_reset row_five_stale row_five_pending \
             row_seven row_seven_reset row_seven_stale row_seven_pending row_scoped row_scoped_label \
             row_scoped_reset row_scoped_stale row_scoped_pending row_expired row_leases; do
@@ -1750,12 +1758,15 @@ render_shared_account_snapshot() {
             [ -n "$row_five" ] && [ "$row_five" != "—" ] && five_color=$(color_for_pct "${row_five%\%}")
             [ "$row_seven" != "—" ] && seven_color=$(color_for_pct "${row_seven%\%}")
             [ "$row_scoped" != "—" ] && scoped_color=$(color_for_pct "${row_scoped%\%}")
-            { [ "$row_five_stale" = "true" ] || [ "$row_seven_stale" = "true" ] || [ "$row_scoped_stale" = "true" ]; } && row_suffix=" ${dim}~ stale${reset}"
+            local name_color
+            name_color=$(paced_name_color "$local_pool" "$row_label" "$white")
+            # A stale row's figures are too old to say whether it can take work.
+            { [ "$row_five_stale" = "true" ] || [ "$row_seven_stale" = "true" ] || [ "$row_scoped_stale" = "true" ]; } && row_suffix=" ${dim}~ stale${reset}" && name_color="$white"
             [ "$row_expired" = "true" ] && row_suffix+=" ${red}⚠ needs reauth${reset}"
             [ "$row_expired" = "canceled" ] && row_suffix=" ${red}⚠ plan canceled${reset}"
             local padded_name
             printf -v padded_name '%-*s' "$name_width" "$row_display"
-            _shared_emit "%b${white}%s${reset} ${five_color}%s${reset}  ${dim}%s${reset}   ${seven_color}%s${reset}   ${scoped_color}%s${reset}  ${dim}%s${reset}%b" \
+            _shared_emit "%b${name_color}%s${reset} ${five_color}%s${reset}  ${dim}%s${reset}   ${seven_color}%s${reset}   ${scoped_color}%s${reset}  ${dim}%s${reset}%b" \
                 "$marker" "$padded_name" "$(_shared_ralign "$row_five" 4)" \
                 "$(_shared_ralign "$row_five_reset" 6)" "$(_shared_ralign "$row_seven" 4)" \
                 "$(_shared_ralign "$row_scoped" 5)" "$(_shared_ralign "$row_scoped_reset" 6)" "$row_suffix"

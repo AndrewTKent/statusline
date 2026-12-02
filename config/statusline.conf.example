@@ -120,7 +120,8 @@
 # they share one budget, in points of weekly allowance: what each has left,
 # spread evenly to its weekly reset. The pool's alone: one account may burn all
 # of it. While it lasts they take work first, soonest reset first; once it is
-# burned they take none until local midnight. Unset, nothing is paced.
+# burned they take none until local midnight. The board draws a paced account's
+# name green while it can take work and red once it cannot. Unset, nothing is paced.
 # Andrew, 2026-11-18 2:47pm PST: "we should burn through each of those accounts
 # enough such that we use an squivalent each day".
 # ACCOUNTS_PACED="acme-team-*"
@@ -137,9 +138,9 @@
 # REMOTE_ACCOUNT_BOARDS="devbox:devbox"
 
 # Name THIS machine's own row group, the same way REMOTE_ACCOUNT_BOARDS names
-# another one's. Purely cosmetic: a bold header line above the local account
-# rows, so this machine's numbers are visually distinct from a pulled remote
-# board's. Unset = no header, the prior behavior.
+# another one's: a bold machine line above the local account rows, carrying the
+# column names, so this machine's numbers are visually distinct from a pulled
+# remote board's. Unset = the rows keep an `acct` column header line instead.
 # LOCAL_MACHINE_NAME="laptop"
 
 # Optional per-board liveness check, one variable per board name (uppercased,

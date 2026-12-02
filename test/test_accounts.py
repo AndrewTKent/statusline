@@ -1,5 +1,6 @@
 """Unit tests for bin/accounts.py — pure logic only (no keychain, no network)."""
 
+import dataclasses
 import hashlib
 import io
 import json
@@ -1898,6 +1899,30 @@ class TestPacedRouting:
         snapshot = accounts.write_statusline_snapshot(accounts.load_blobs(), error=None)
 
         assert "pacing" not in snapshot and not accounts.PACING_PATH.exists()
+
+    def test_the_board_snapshot_says_which_paced_accounts_can_take_work(self, tmp_path, monkeypatch):
+        resets = {**self._account("team-1", 5.0, 40.0, 3.0), **self._account("team-2", 85.0, 40.0, 3.0)}
+        self._board(tmp_path, monkeypatch, resets, codex={"team-1": self._codex(20.0, 3.0)})
+        monkeypatch.setattr(accounts, "SNAPSHOT_PATH", tmp_path / "snapshot.json")
+
+        snapshot = accounts.write_statusline_snapshot(accounts.load_blobs(), error=None)
+
+        assert snapshot["pacing"]["takes_work"] == {"team-1": True, "team-2": False, "team-1-codex": True}
+
+    def test_a_spent_pool_can_give_none_of_its_accounts_work(self, tmp_path, monkeypatch):
+        self._board(tmp_path, monkeypatch, self._account("team-1", 5.0, 40.0, 3.0), codex={"team-1": self._codex(20.0, 3.0)})
+        reset = time.time() + 3 * DAY
+        pace = self._pace({"team-1": (4.0, 4.0, reset), "codex:team-1": (0.0, 4.0, reset)}, closed=True)
+        rows = accounts.route_rows(accounts.load_blobs(), None, time.time())
+
+        assert accounts.paced_takes_work(rows, pace, time.time()) == {"team-1": False, "team-1-codex": False}
+
+    def test_a_pace_with_a_problem_says_nothing_of_its_accounts(self, tmp_path, monkeypatch):
+        self._board(tmp_path, monkeypatch, self._account("team-1", 5.0, 40.0, 3.0))
+        pace = dataclasses.replace(self._pace({"team-1": (0.0, 4.0, time.time() + 3 * DAY)}), problem="no fresh weekly figure")
+        rows = accounts.route_rows(accounts.load_blobs(), None, time.time())
+
+        assert accounts.paced_takes_work(rows, pace, time.time()) == {}
 
 
 class TestProfileNearWall:

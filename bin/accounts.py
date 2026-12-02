@@ -2271,7 +2271,8 @@ def write_statusline_snapshot(blobs: dict, *, error: str | None) -> dict:
         },
         "accounts": accounts_snapshot,
     }
-    pace = pacing_today(route_rows(blobs, None, now_ts), now_ts)
+    rows = route_rows(blobs, None, now_ts)
+    pace = pacing_today(rows, now_ts)
     if pace is not None:
         snapshot["pacing"] = {
             "patterns": paced_patterns(),
@@ -2281,6 +2282,7 @@ def write_statusline_snapshot(blobs: dict, *, error: str | None) -> dict:
             "since": int(pace.since),
             "until": int(pace.day_end),
             "problem": pace.problem,
+            "takes_work": paced_takes_work(rows, pace, now_ts),
         }
     _write_0600(SNAPSHOT_PATH, json.dumps(snapshot, indent=2, sort_keys=True) + "\n")
     return snapshot
@@ -2577,6 +2579,18 @@ def paced_lead(claude_rows: list[dict], codex_rows: list[dict], pace: Pace | Non
         return None
     _, kind, label = min(candidates)
     return f"{kind} {label}"
+
+
+def paced_takes_work(rows: list[dict], pace: Pace, now: float) -> dict[str, bool]:
+    """Each member of today's pool by its board name, and whether the router would give it work
+    now. Empty while the pace has a problem, since routing then runs as if unpaced."""
+    if pace.problem is not None:
+        return {}
+    takes_work = {row["label"]: pace.leads(row) for row in rows if row["label"] in pace.labels}
+    for row in codex_paced_rows(paced_patterns(), now):
+        if row["label"] in pace.labels:
+            takes_work[pool_name(row["label"])] = pace.open and row["takes_work"]
+    return takes_work
 
 
 def paced_first(rows: list[dict], pace: Pace) -> list[dict]:

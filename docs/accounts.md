@@ -275,15 +275,18 @@ ACCOUNTS_PACED="acme-team-*"
   Each account in the pool is flagged `[paced]`, or `[paced, out for today]`
   once the budget is spent, and a paced Codex account is listed below the
   Claude ones as the board names it, `acme-team-1-codex`.
-  The board's snapshot carries it, so the account board, here and on a machine
-  that shows this one as a remote board, ends that board's header line with it:
-  `■ devbox · 12s ago · team 9.0/15.2 today`, then
-  `team spent Nov 23`, the day it was spent, once it is spent, or
-  `not pacing: <why>` on bad data. The paced set reads by a short name, its
-  patterns without a trailing `-*` or a leading `sol-` (`sol-team-*` reads
-  `team`), and as written when they do not come to one name. A local table with
-  no `LOCAL_MACHINE_NAME` header carries it on the column header above its
-  rows. The `✓ best next` marker on the older account table, without
+  The board's snapshot carries, for each account in the pool, whether the
+  router would give it work now, so the account board, here and on a machine
+  that shows this one as a remote board, colours each paced account's name:
+  green while it can take work, red once it cannot, because the pool's budget
+  for the day is spent (every paced name turns red) or the account itself is
+  past the ceilings above (a Claude account at 80% five-hour or 90% weekly, a
+  Codex account the Codex router would not route to). An account outside the
+  pool keeps its usual name colour, and so does a paced one whose row is stale
+  or whose board is too old to trust, since its figures cannot say. The board
+  writes no pacing text; a machine that cannot pace ends its machine line with
+  `not pacing: <why>`. The budget and burn are in `accounts status`. The
+  `✓ best next` marker on the older account table, without
   `SHARED_ACCOUNT_SNAPSHOT=1`, does not follow pacing.
 - `accounts lead` prints `claude <label>` or `codex <label>` for the paced
   account first in line while the pool has budget; otherwise `claude <label>`
@@ -295,24 +298,26 @@ ACCOUNTS_PACED="acme-team-*"
 
 ## Naming this machine
 
-`LOCAL_MACHINE_NAME` labels the local table with a bold header line, the same
-way a remote board is labeled by its own name below it — purely cosmetic, so a
-board with several machines on it reads as "whose numbers are these" at a
-glance instead of by position alone.
+`LOCAL_MACHINE_NAME` labels the local table with a bold machine line, the same
+way a remote board is labeled by its own name below it, so a board with several
+machines on it reads as "whose numbers are these" at a glance instead of by
+position alone. Each machine line carries the table's column names, so the
+board needs no column header line of its own; the name column is as wide as the
+longest machine or account name.
 
 ```bash
 LOCAL_MACHINE_NAME="laptop"
 ```
 
 ```
-  acct                5h   reset   week   fable   reset
-■ laptop
-* Work               84%   2h15m    51%     80%      2d
-· Personal            0%       —   100%      8%     23h
-■ devbox · 1m ago
+■ laptop        5h   reset   week   fable   reset
+* Work         84%   2h15m    51%     80%      2d
+· Personal      0%       —   100%      8%     23h
+■ devbox        5h   reset   week   fable   reset · 1m ago
 ```
 
-Unset by default — no header, the prior rendering.
+Unset by default: the local rows keep the `acct` column header line above them,
+and a remote board's machine line still carries its own column names.
 
 ## Remote account boards
 
@@ -321,12 +326,11 @@ same router over its own accounts and polls itself; this machine copies the two
 files that poll publishes and renders them below its local table.
 
 ```
-  acct                5h   reset   week   fable   reset
-■ laptop
-* Work               84%   2h15m    51%     80%      2d
-· Personal            0%       —   100%      8%     23h
-■ devbox · 1m ago
-· Team-1             12%   3h40m    26%      4%      5d
+■ laptop        5h   reset   week   fable   reset
+* Work         84%   2h15m    51%     80%      2d
+· Personal      0%       —   100%      8%     23h
+■ devbox        5h   reset   week   fable   reset · 1m ago
+· Team-1       12%   3h40m    26%      4%      5d
 · ▸ fix-cache        running · Team-1 · #412 ☀️
 ·     review loop 14/15 agents · 12m
 ```

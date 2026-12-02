@@ -3199,6 +3199,35 @@ class CodexStatuslineTest(unittest.TestCase):
             },
         )
 
+    def _remote_only_footer(self) -> list[str]:
+        """A footer whose board has no local rows: one remote board with a row, one stopped."""
+        data = {
+            "model_display": "GPT-5.6", "reasoning_effort": "max", "session_age_seconds": 0,
+            "account": "andrew@example.com", "repo": "statusline",
+            "branch": "main", "pull_request": None, "context_window": 1000,
+            "tokens": {"today": 0, "week": 0, "lifetime": 0},
+            "usage": {"context_window": 1000, "context_used": 0, "session_total": 0, "rate_limits": {}},
+        }
+        board = {"current_label": "andrew", "mode": "auto", "selected": "", "rows": [], "remote": [
+            {"board": "workstation-1", "stopped": False, "age_s": 60, "fresh": True,
+             "rows": [{"label": "personal", "weekly": {"used_percent": 13.0, "resets_at": 1_900_604_800}}]},
+            {"board": "devbox", "stopped": True, "age_s": 0, "fresh": False, "rows": []},
+        ]}
+        with mock.patch.object(codex_statusline, "codex_account_board", return_value=board):
+            return codex_statusline.render_footer(data, 80, codex_statusline.Palette(False)).splitlines()
+
+    def test_a_board_with_only_remote_rows_has_no_column_header_line(self) -> None:
+        self.assertFalse(any(line.strip().startswith("acct") for line in self._remote_only_footer()))
+
+    def test_a_long_board_name_widens_the_name_column_its_rows_share(self) -> None:
+        lines = self._remote_only_footer()
+        board_line = next(line for line in lines if line.startswith("  · workstation-1 "))
+        row = next(line for line in lines if line.startswith("  · Personal "))
+        self.assertEqual(board_line.index("week") + 4, row.index("13%") + 3)
+
+    def test_a_stopped_remote_board_keeps_its_line_without_column_names(self) -> None:
+        self.assertIn("  · devbox · stopped", self._remote_only_footer())
+
     def test_render_footer_shows_live_limits_and_workers_within_width(self) -> None:
         data = {
             "model_display": "GPT-5.6",
@@ -3296,7 +3325,10 @@ class CodexStatuslineTest(unittest.TestCase):
             no_resets = codex_statusline.render_footer(data, 80, codex_statusline.Palette(False)).splitlines()
         self.assertNotIn("resets", next(line for line in no_resets if line.strip().startswith("acct")))
         self.assertFalse(next(line for line in no_resets if line.startswith("  · Personal")).endswith("—"))
-        remote_row = no_resets[[i for i, line in enumerate(no_resets) if "· remote ·" in line][0] + 1]
+        remote_index = [i for i, line in enumerate(no_resets) if line.startswith("  · remote ")][0]
+        remote_line, remote_row = no_resets[remote_index], no_resets[remote_index + 1]
+        self.assertEqual(remote_line, "  · remote     week renews · 2h ago")
+        self.assertEqual(remote_line.index("week") + 4, remote_row.index("13%") + 3)
         self.assertTrue(remote_row.endswith(" 2h ago · stale"))
         self.assertNotIn("— · ", remote_row)
         self.assertNotIn("5h", account_header)
@@ -3343,7 +3375,7 @@ class CodexStatuslineTest(unittest.TestCase):
         )
         self.assertIn("* Andrew", compact)
         self.assertIn("· Personal", compact)
-        self.assertLess(compact.index("· remote ·"), compact.index("remote-review"))
+        self.assertLess(compact.index("· remote "), compact.index("remote-review"))
         self.assertLess(compact.index("remote-review"), compact.index("remote-panel"))
         self.assertLess(compact.index("remote-panel"), compact.index("⏵⏵"))
         self.assertLess(compact.index("⏵⏵"), compact.index("◯ build"))
