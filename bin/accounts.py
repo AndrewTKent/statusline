@@ -2279,6 +2279,7 @@ def write_statusline_snapshot(blobs: dict, *, error: str | None) -> dict:
             "budget": round(pace.budget, 2),
             "burned": round(pace.burned, 2),
             "closed": pace.closed,
+            "draining": sorted(map(pool_name, pace.draining)),
             "since": int(pace.since),
             "until": int(pace.day_end),
             "problem": pace.problem,
@@ -2457,11 +2458,16 @@ def rank_profile_rows(
 # account's week): for each, what it has left spread evenly over the time to its weekly reset,
 # today's part of it. The budget is the pool's alone, so one account may burn all of it. While
 # some is left the paced accounts lead routing, the one furthest behind its own share first;
-# once the pool's burn reaches it they take no work until the next local midnight. Bad data
-# leaves routing as if unpaced.
+# once the pool's burn reaches it they take no work until the next local midnight. An account in
+# the last hours of its week (ACCOUNTS_PACED_DRAIN_HOURS) is drained instead: it brings all it has
+# left, leads the others, and takes work whatever the pool has burned, since what it leaves is
+# lost at its reset. Bad data leaves routing as if unpaced.
 
 PACING_PATH = HOME / ".accounts" / "pacing.json"
 PACING_LOCK_PATH = HOME / ".accounts" / "pacing.lock"
+# One line per finished day: that day's ledger, each account's first and last reading and its share.
+PACING_HISTORY_PATH = HOME / ".accounts" / "pacing-history.jsonl"
+DRAIN_HOURS_DEFAULT = 48.0
 HOME_ZONE = "America/Los_Angeles"
 # A Codex account's key in the pool: a Claude label holds no colon, so the two never collide.
 CODEX_POOL_PREFIX = "codex:"
@@ -2481,6 +2487,8 @@ class Pace:
     problem: str | None = None
     # Each counted account's burn today, its share of today, and when its week resets.
     standing: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    # The counted accounts in the last hours of their week, which the day's budget never holds back.
+    draining: frozenset[str] = frozenset()
 
     @property
     def closed(self) -> bool:
@@ -2490,19 +2498,19 @@ class Pace:
     def open(self) -> bool:
         return self.problem is None and not self.closed
 
+    def takes(self, key: str) -> bool:
+        """Whether the pace lets KEY take work: the pool has budget left, or KEY is draining."""
+        return self.problem is None and key in self.labels and (not self.closed or key in self.draining)
+
     def leads(self, row: dict) -> bool:
-        return (
-            self.open
-            and row["label"] in self.labels
-            and _rate_eligible(row["five_hour"], row["seven_day"])
-        )
+        return self.takes(row["label"]) and _rate_eligible(row["five_hour"], row["seven_day"])
 
     def lead_order(self, key: str) -> tuple:
-        """Where a paced account that can take work stands in line: one whose week ends today
-        first, until it has burned its share, since what it leaves is lost; then the one furthest
-        behind its own share of today. Ties, and an account with no share, go by soonest reset."""
+        """Where a paced account that can take work stands in line: one that is draining first,
+        soonest reset first, since what it leaves is lost; then the one furthest behind its own
+        share of today. Ties, and an account with no share, go by soonest reset."""
         burned, share, resets_at = self.standing[key]
-        if resets_at <= self.day_end and burned < share:
+        if key in self.draining:
             return (0, 0.0, resets_at)
         return (1, burned / share if share > 0 else math.inf, resets_at)
 
@@ -2512,9 +2520,19 @@ def paced_patterns() -> list[str]:
     return _conf_var("ACCOUNTS_PACED").split()
 
 
+def paced_drain_s() -> float:
+    """How long before its weekly reset a paced account is drained, from ACCOUNTS_PACED_DRAIN_HOURS."""
+    raw = _conf_var("ACCOUNTS_PACED_DRAIN_HOURS").strip()
+    try:
+        hours = float(raw) if raw else DRAIN_HOURS_DEFAULT
+    except ValueError:
+        hours = DRAIN_HOURS_DEFAULT
+    return max(0.0, hours) * 3600.0
+
+
 def pacing_excludes(pace: Pace | None) -> set[str]:
-    """The paced accounts once today's budget is spent."""
-    return set(pace.labels) if pace is not None and pace.closed else set()
+    """The paced accounts today's spent budget holds back: all of them but the ones draining."""
+    return set(pace.labels - pace.draining) if pace is not None and pace.closed else set()
 
 
 def paced_out_codex(pace: Pace | None) -> set[str]:
@@ -2563,7 +2581,7 @@ def codex_paced_rows(patterns: list[str], now: float) -> list[dict]:
 def paced_lead(claude_rows: list[dict], codex_rows: list[dict], pace: Pace | None) -> str | None:
     """`claude <label>` or `codex <label>`: the paced account that can take work and stands first
     in the pace's order; None while the pool is spent or not pacing."""
-    if pace is None or not pace.open:
+    if pace is None or pace.problem is not None:
         return None
     candidates = [
         (pace.lead_order(row["label"]), "claude", row["label"])
@@ -2573,7 +2591,7 @@ def paced_lead(claude_rows: list[dict], codex_rows: list[dict], pace: Pace | Non
     candidates += [
         (pace.lead_order(row["label"]), "codex", row["label"].removeprefix(CODEX_POOL_PREFIX))
         for row in codex_rows
-        if row["takes_work"]
+        if row["takes_work"] and pace.takes(row["label"])
     ]
     if not candidates:
         return None
@@ -2589,7 +2607,7 @@ def paced_takes_work(rows: list[dict], pace: Pace, now: float) -> dict[str, bool
     takes_work = {row["label"]: pace.leads(row) for row in rows if row["label"] in pace.labels}
     for row in codex_paced_rows(paced_patterns(), now):
         if row["label"] in pace.labels:
-            takes_work[pool_name(row["label"])] = pace.open and row["takes_work"]
+            takes_work[pool_name(row["label"])] = pace.takes(row["label"]) and row["takes_work"]
     return takes_work
 
 
@@ -2634,9 +2652,12 @@ def _paced_window(start: float, start_pct: float, pct: float, resets_at: float, 
     }
 
 
-def advance_pacing(ledger: dict | None, rows: list[dict], now: float, zone) -> tuple[dict, Pace]:
+def advance_pacing(
+    ledger: dict | None, rows: list[dict], now: float, zone, drain_s: float = DRAIN_HOURS_DEFAULT * 3600.0
+) -> tuple[dict, Pace]:
     """Today's ledger once ROWS, the paced accounts that can take work, are read into it, and
-    the pace it gives. A ledger from another day starts over."""
+    the pace it gives. A ledger from another day starts over. An account whose week ends within
+    DRAIN_S is draining: its share is all its week had left when today's count of it began."""
     day, _, day_end = local_day(now, zone)
     if ledger is not None and ledger.get("day") == day:
         ledger = copy.deepcopy(ledger)
@@ -2664,10 +2685,17 @@ def advance_pacing(ledger: dict | None, rows: list[dict], now: float, zone) -> t
             else:
                 last["last_pct"] = max(last["last_pct"], pct)
         counted.append(label)
+    draining = frozenset(label for label in counted if windows_by_label[label][-1]["resets_at"] - now <= drain_s)
+
+    def share(label: str) -> float:
+        *earlier, last = windows_by_label[label]
+        last_share = max(0.0, 100.0 - last["start_pct"]) if label in draining else last["share"]
+        return sum(window["share"] for window in earlier) + last_share
+
     standing = {
         label: (
             sum(max(0.0, window["last_pct"] - window["start_pct"]) for window in windows_by_label[label]),
-            sum(window["share"] for window in windows_by_label[label]),
+            share(label),
             windows_by_label[label][-1]["resets_at"],
         )
         for label in counted
@@ -2685,6 +2713,7 @@ def advance_pacing(ledger: dict | None, rows: list[dict], now: float, zone) -> t
         day_end=day_end,
         problem=problem,
         standing=standing,
+        draining=draining,
     )
     return ledger, pace
 
@@ -2722,7 +2751,10 @@ def pacing_today(rows: list[dict] | None = None, now: float | None = None) -> Pa
         with open(PACING_LOCK_PATH, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             ledger = _load_pacing()
-            updated, pace = advance_pacing(ledger, paced, now, pacing_zone())
+            updated, pace = advance_pacing(ledger, paced, now, pacing_zone(), paced_drain_s())
+            if ledger is not None and ledger.get("day") != updated["day"]:
+                with open(PACING_HISTORY_PATH, "a", opener=lambda path, flags: os.open(path, flags, 0o600)) as history:
+                    history.write(json.dumps(ledger, sort_keys=True) + "\n")
             if updated != ledger:
                 _write_0600(PACING_PATH, json.dumps(updated, indent=2, sort_keys=True) + "\n")
         return pace
@@ -2751,15 +2783,18 @@ def describe_pace(pace: Pace, patterns: list[str]) -> str:
         return f"{head} — NOT PACING, {pace.problem}; routing as if unpaced"
     zone = pacing_zone()
     today, day_start, _ = local_day(time.time(), zone)
+    draining = ", ".join(sorted(map(pool_name, pace.draining)))
     if pace.closed:
         return (
             f"{head} — today's budget of {pace.budget:.1f} points is spent ({pace.burned:.1f} burned);"
             f" they take no work until {_clock(pace.day_end, zone, today)}"
+            + (f", but {draining} drains on to its reset" if draining else "")
         )
     counted = f", counted from {_clock(pace.since, zone, today)}" if pace.since > day_start else ""
     return (
-        f"{head} — first (a week ending today, then the furthest behind its share);"
-        f" today's budget {pace.budget:.1f} points,"
+        f"{head} — first (a week in its last hours, then the furthest behind its share);"
+        + (f" draining {draining};" if draining else "")
+        + f" today's budget {pace.budget:.1f} points,"
         f" {pace.burned:.1f} burned, {pace.budget - pace.burned:.1f} left{counted}"
     )
 
@@ -4156,6 +4191,8 @@ def pool_flag(key: str, pace: Pace | None) -> str:
     """How status marks a member of today's pool: taking work, or out for the day."""
     if pace is None or pace.problem is not None or key not in pace.labels:
         return ""
+    if key in pace.draining:
+        return "  [paced, draining]"
     return "  [paced, out for today]" if pace.closed else "  [paced]"
 
 

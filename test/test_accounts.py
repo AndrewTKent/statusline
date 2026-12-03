@@ -1309,12 +1309,17 @@ class TestPacingBudget:
             None,
             [
                 paced_row("team-1", 4.0, MIDNIGHT + 6.5 * DAY),
-                paced_row("team-2", 20.0, MIDNIGHT + 2 * DAY),
+                paced_row("team-2", 20.0, MIDNIGHT + 3 * DAY),
             ],
             MIDNIGHT,
         )
 
-        assert pace.budget == pytest.approx(96.0 / 6.5 + 80.0 / 2)
+        assert pace.budget == pytest.approx(96.0 / 6.5 + 80.0 / 3)
+
+    def test_an_account_in_the_last_48_hours_of_its_week_brings_all_it_has_left(self):
+        _, pace = advance(None, [paced_row("team-2", 20.0, MIDNIGHT + 1.5 * DAY)], MIDNIGHT)
+
+        assert (pace.budget, pace.draining) == (pytest.approx(80.0), {"team-2"})
 
     def test_an_account_that_resets_during_the_day_brings_all_it_has_left(self):
         _, pace = advance(None, [paced_row("team-2", 65.0, MIDNIGHT + 0.5 * DAY)], MIDNIGHT)
@@ -1416,6 +1421,7 @@ class TestPacedRouting:
         accounts.CONF_PATH.write_text(conf)
         monkeypatch.setattr(accounts, "PACING_PATH", tmp_path / "pacing.json")
         monkeypatch.setattr(accounts, "PACING_LOCK_PATH", tmp_path / "pacing.lock")
+        monkeypatch.setattr(accounts, "PACING_HISTORY_PATH", tmp_path / "pacing-history.jsonl")
         monkeypatch.setenv("STATUSLINE_TZ", "UTC")
         if ledger is not None:
             accounts.PACING_PATH.write_text(json.dumps(ledger))
@@ -1467,18 +1473,18 @@ class TestPacedRouting:
         return capsys.readouterr().out.strip()
 
     @staticmethod
-    def _spent_today(windows):
-        """A ledger for today: label -> (start_pct, share)."""
+    def _spent_today(windows, *, resets_in_days=3.0, day=None):
+        """A ledger for today, or DAY: label -> (start_pct, share)."""
         return {
             "version": 1,
-            "day": datetime.now(timezone.utc).date().isoformat(),
+            "day": day or datetime.now(timezone.utc).date().isoformat(),
             "accounts": {
                 label: [
                     {
                         "from": time.time() - 60,
                         "start_pct": start,
                         "last_pct": start,
-                        "resets_at": time.time() + 3 * DAY,
+                        "resets_at": time.time() + resets_in_days * DAY,
                         "share": share,
                     }
                 ]
@@ -1583,6 +1589,43 @@ class TestPacedRouting:
 
         assert accounts.select_profile() is None
 
+    def test_a_spent_pool_still_gives_work_to_an_account_in_the_last_48_hours_of_its_week(
+        self, tmp_path, monkeypatch
+    ):
+        # team-2 has burned 95 points against the pool's 80, so the pool is spent; team-1's week ends in a day.
+        ledger = self._spent_today({"team-1": (30.0, 10.0)}, resets_in_days=1.0)
+        ledger["accounts"].update(self._spent_today({"team-2": (0.0, 10.0)}, resets_in_days=5.0)["accounts"])
+        self._board(
+            tmp_path,
+            monkeypatch,
+            {
+                **self._account("team-1", 5.0, 40.0, 1.0),
+                **self._account("team-2", 5.0, 95.0, 5.0),
+                **self._account("max-1", 5.0, 10.0, 3.0),
+            },
+            ledger=ledger,
+        )
+
+        assert (accounts.pacing_today().closed, accounts.select_profile()["label"]) == (True, "team-1")
+
+    def test_the_drain_window_is_set_by_accounts_paced_drain_hours(self, tmp_path, monkeypatch):
+        self._board(
+            tmp_path,
+            monkeypatch,
+            self._account("team-1", 5.0, 40.0, 1.0),
+            conf='ACCOUNTS_PACED="team-*"\nACCOUNTS_PACED_DRAIN_HOURS=12\n',
+        )
+
+        assert accounts.pacing_today().draining == frozenset()
+
+    def test_a_finished_days_ledger_is_kept_as_one_line_of_history(self, tmp_path, monkeypatch):
+        yesterday = self._spent_today({"team-1": (30.0, 10.0)}, day="2026-11-17")
+        self._board(tmp_path, monkeypatch, self._account("team-1", 5.0, 40.0, 3.0), ledger=yesterday)
+
+        accounts.pacing_today()
+
+        assert [json.loads(line) for line in accounts.PACING_HISTORY_PATH.read_text().splitlines()] == [yesterday]
+
     def test_a_walled_session_is_not_handed_to_a_paced_account_out_for_the_day(
         self, tmp_path, monkeypatch
     ):
@@ -1627,12 +1670,14 @@ class TestPacedRouting:
         assert accounts.select_profile()["label"] == "team-1"
 
     @staticmethod
-    def _pace(standing, *, closed=False):
+    def _pace(standing, *, closed=False, draining=()):
         """A pace on today's UTC day over STANDING (key -> burned, share, resets_at), open or spent."""
         day_end = (time.time() // DAY + 1) * DAY
         budget = sum(share for _, share, _ in standing.values())
         burned = budget if closed else 0.0
-        return accounts.Pace(frozenset(standing), budget, burned, day_end - DAY, day_end, standing=standing)
+        return accounts.Pace(
+            frozenset(standing), budget, burned, day_end - DAY, day_end, standing=standing, draining=frozenset(draining)
+        )
 
     def test_a_claude_and_a_codex_account_of_one_label_are_two_members_of_one_pool(
         self, tmp_path, monkeypatch
@@ -1710,31 +1755,27 @@ class TestPacedRouting:
         assert accounts.codex_paced_rows(["team-*"], time.time()) == []
 
     @pytest.mark.parametrize(
-        ("standing", "first"),
+        ("standing", "draining", "first"),
         [
-            ({"team-1": (2.0, 4.0, 3), "codex:team-1": (0.0, 4.0, 7)}, "codex:team-1"),
-            ({"team-1": (0.0, 4.0, 3), "codex:team-1": (0.0, 4.0, 7)}, "team-1"),
-            ({"team-1": (5.0, 30.0, -1), "codex:team-1": (0.0, 4.0, 7)}, "team-1"),
-            ({"team-1": (30.0, 30.0, -1), "codex:team-1": (1.0, 4.0, 7)}, "codex:team-1"),
-            ({"team-1": (0.0, 0.0, 3), "codex:team-1": (3.0, 4.0, 7)}, "codex:team-1"),
+            ({"team-1": (2.0, 4.0, 3), "codex:team-1": (0.0, 4.0, 7)}, (), "codex:team-1"),
+            ({"team-1": (0.0, 4.0, 3), "codex:team-1": (0.0, 4.0, 7)}, (), "team-1"),
+            ({"team-1": (25.0, 30.0, 1), "codex:team-1": (0.0, 4.0, 7)}, ("team-1",), "team-1"),
+            ({"team-1": (0.0, 30.0, 1.5), "codex:team-1": (9.0, 10.0, 0.5)}, ("team-1", "codex:team-1"), "codex:team-1"),
+            ({"team-1": (0.0, 0.0, 3), "codex:team-1": (3.0, 4.0, 7)}, (), "codex:team-1"),
         ],
         ids=[
             "furthest-behind-its-share",
             "a-tie-goes-to-the-soonest-reset",
-            "a-week-ending-today-leads-until-its-share-is-burned",
-            "then-the-furthest-behind-again",
+            "a-draining-week-leads-however-much-of-its-share-is-burned",
+            "two-draining-weeks-go-soonest-reset-first",
             "no-share-goes-last",
         ],
     )
-    def test_the_paced_account_first_in_line_is_the_one_furthest_behind_its_share(self, standing, first):
-        day_end = (time.time() // DAY + 1) * DAY
-        # Resets are in days from now, or -1 for an hour before the day ends.
-        standing = {
-            key: (burned, share, day_end - 3600 if days < 0 else time.time() + days * DAY)
-            for key, (burned, share, days) in standing.items()
-        }
+    def test_the_paced_account_first_in_line_is_the_one_furthest_behind_its_share(self, standing, draining, first):
+        # Resets are in days from now.
+        standing = {key: (burned, share, time.time() + days * DAY) for key, (burned, share, days) in standing.items()}
 
-        assert min(standing, key=self._pace(standing).lead_order) == first
+        assert min(standing, key=self._pace(standing, draining=draining).lead_order) == first
 
     @pytest.mark.parametrize(
         ("five_hour", "takes_work", "first", "lead"),
@@ -1757,6 +1798,11 @@ class TestPacedRouting:
         codex_rows = [{"label": "codex:team-1", "takes_work": takes_work}]
 
         assert accounts.paced_lead(claude_rows, codex_rows, pace) == lead
+
+    def test_a_spent_pool_leads_with_a_codex_account_that_is_draining(self):
+        pace = self._pace({"codex:team-1": (4.0, 4.0, time.time() + DAY)}, closed=True, draining={"codex:team-1"})
+
+        assert accounts.paced_lead([], [{"label": "codex:team-1", "takes_work": True}], pace) == "codex team-1"
 
     def test_a_spent_pool_has_no_paced_lead(self):
         pace = self._pace({"codex:team-1": (4.0, 4.0, time.time() + 3 * DAY)}, closed=True)
@@ -1839,10 +1885,18 @@ class TestPacedRouting:
         accounts.cmd_status(types.SimpleNamespace())
 
         assert (
-            "paced: team-* — first (a week ending today, then the furthest behind its share);"
+            "paced: team-* — first (a week in its last hours, then the furthest behind its share);"
             " today's budget 10.0 points,"
             " 3.0 burned, 7.0 left"
         ) in capsys.readouterr().out
+
+    def test_status_names_the_account_being_drained(self, tmp_path, monkeypatch, capsys):
+        self._board(tmp_path, monkeypatch, self._account("team-1", 5.0, 33.0, 1.0))
+
+        accounts.cmd_status(types.SimpleNamespace())
+
+        out = capsys.readouterr().out
+        assert ("share); draining team-1; today's budget" in out, "[paced, draining]" in out) == (True, True)
 
     def test_status_says_when_a_spent_pool_takes_work_again(self, tmp_path, monkeypatch, capsys):
         self._board(
@@ -1916,6 +1970,16 @@ class TestPacedRouting:
         rows = accounts.route_rows(accounts.load_blobs(), None, time.time())
 
         assert accounts.paced_takes_work(rows, pace, time.time()) == {"team-1": False, "team-1-codex": False}
+
+    def test_a_spent_pool_gives_a_draining_codex_account_work_on_the_board(self, tmp_path, monkeypatch):
+        self._board(tmp_path, monkeypatch, self._account("team-1", 5.0, 40.0, 3.0), codex={"team-1": self._codex(20.0, 1.0)})
+        reset = time.time() + 3 * DAY
+        pace = self._pace(
+            {"team-1": (4.0, 4.0, reset), "codex:team-1": (0.0, 4.0, reset)}, closed=True, draining={"codex:team-1"}
+        )
+        rows = accounts.route_rows(accounts.load_blobs(), None, time.time())
+
+        assert accounts.paced_takes_work(rows, pace, time.time()) == {"team-1": False, "team-1-codex": True}
 
     def test_a_pace_with_a_problem_says_nothing_of_its_accounts(self, tmp_path, monkeypatch):
         self._board(tmp_path, monkeypatch, self._account("team-1", 5.0, 40.0, 3.0))
