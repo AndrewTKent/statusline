@@ -10,13 +10,14 @@ on:
 permissions:
   contents: read
 
-# Every job runs on my own runners on hound. A job runs only for a push, a dispatch, or a PR whose
-# branch lives in this repo; a fork's PR is refused here as well as held for approval in the repo's
-# Actions settings, so code from outside never gets a runner.
+# Every job runs on my own runners: hound's, or the ones the repo's CI_RUNNER variable names. A job
+# runs only for a push, a dispatch, or a PR whose branch lives in this repo; a fork's PR is refused
+# here as well as held for approval in the repo's Actions settings, so code from outside never gets
+# a runner.
 jobs:
   lint:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, sl-hound]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '["self-hosted","Linux","X64","sl-hound"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,7 +36,7 @@ jobs:
 
   test-claude:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, sl-hound]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '["self-hosted","Linux","X64","sl-hound"]') }}
     timeout-minutes: 10
     steps:
       - name: Fresh HOME for this job
@@ -52,7 +53,7 @@ jobs:
 
   test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, sl-hound]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '["self-hosted","Linux","X64","sl-hound"]') }}
     timeout-minutes: 15
     steps:
       - name: Fresh HOME for this job
