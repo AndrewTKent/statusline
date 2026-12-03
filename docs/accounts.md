@@ -246,6 +246,14 @@ ACCOUNTS_PACED="acme-team-*"
   7:08pm PST, on a team account that reset with 16 points unused and another a
   day from its reset with 23 left: "have they been burning down at the right
   rate eacah day?", "fix that shit".
+- **A spent pool takes work again when nothing else can.** If the budget is
+  spent and every other account on the machine is walled (past its five-hour
+  or weekly ceiling), the paced accounts take work as before, rather than
+  leave a session with nowhere to run; the board marks them `[paced, past
+  today's budget]`. They step back as soon as another account has room. A
+  machine with no other account at all keeps the stop below. Andrew, 2026-12-03
+  1:41pm PST: "if the max account burns out - and we're past the daily cap for
+  teams - does it fallback to team? it should".
 - **Once the pool's burn reaches its budget the paced accounts that are not
   draining take no work until the next local midnight.** New sessions and handoffs go to the
   machine's other accounts, and `accounts lead` names a Codex account only if it
