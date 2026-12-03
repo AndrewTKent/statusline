@@ -1626,7 +1626,7 @@ class TestPacedRouting:
 
         assert [json.loads(line) for line in accounts.PACING_HISTORY_PATH.read_text().splitlines()] == [yesterday]
 
-    def test_a_walled_session_is_not_handed_to_a_paced_account_out_for_the_day(
+    def test_a_spent_pool_takes_a_walled_sessions_work_when_no_other_account_can(
         self, tmp_path, monkeypatch
     ):
         self._board(
@@ -1636,9 +1636,25 @@ class TestPacedRouting:
             ledger=self._spent_today({"team-1": (30.0, 10.0)}),
         )
 
-        assert accounts.handoff_target(
-            "max-1", require_fable=False, margin_pct=accounts.HANDOFF_MARGIN_PCT
-        ) is None
+        target = accounts.handoff_target("max-1", require_fable=False, margin_pct=accounts.HANDOFF_MARGIN_PCT)
+
+        assert target == "team-1"
+
+    def test_a_spent_pool_stays_out_while_another_account_has_room(self, tmp_path, monkeypatch):
+        self._board(
+            tmp_path,
+            monkeypatch,
+            {
+                **self._account("max-1", 95.0, 10.0, 3.0),
+                **self._account("max-2", 5.0, 10.0, 3.0),
+                **self._account("team-1", 5.0, 40.0, 3.0),
+            },
+            ledger=self._spent_today({"team-1": (30.0, 10.0)}),
+        )
+
+        target = accounts.handoff_target("max-1", require_fable=False, margin_pct=accounts.HANDOFF_MARGIN_PCT)
+
+        assert target == "max-2"
 
     def test_a_session_held_for_a_spent_pool_wakes_at_local_midnight(self, tmp_path, monkeypatch):
         self._board(
@@ -1898,6 +1914,22 @@ class TestPacedRouting:
         out = capsys.readouterr().out
         assert ("share); draining team-1; today's budget" in out, "[paced, draining]" in out) == (True, True)
 
+    def test_status_says_a_spent_pool_is_taking_work_because_nothing_else_can(self, tmp_path, monkeypatch, capsys):
+        self._board(
+            tmp_path,
+            monkeypatch,
+            {**self._account("max-1", 95.0, 10.0, 3.0), **self._account("team-1", 5.0, 40.0, 3.0)},
+            ledger=self._spent_today({"team-1": (30.0, 10.0)}),
+        )
+
+        accounts.cmd_status(types.SimpleNamespace())
+
+        out = capsys.readouterr().out
+        assert (
+            "is spent (10.0 burned), but no other account can take work, so they take it until one can" in out,
+            "[paced, past today's budget]" in out,
+        ) == (True, True)
+
     def test_status_says_when_a_spent_pool_takes_work_again(self, tmp_path, monkeypatch, capsys):
         self._board(
             tmp_path,
@@ -1980,6 +2012,16 @@ class TestPacedRouting:
         rows = accounts.route_rows(accounts.load_blobs(), None, time.time())
 
         assert accounts.paced_takes_work(rows, pace, time.time()) == {"team-1": False, "team-1-codex": True}
+
+    def test_a_spent_pool_with_nothing_else_to_run_on_shows_its_accounts_taking_work(self, tmp_path, monkeypatch):
+        self._board(tmp_path, monkeypatch, self._account("team-1", 5.0, 40.0, 3.0), codex={"team-1": self._codex(20.0, 3.0)})
+        reset = time.time() + 3 * DAY
+        spent = self._pace({"team-1": (4.0, 4.0, reset), "codex:team-1": (0.0, 4.0, reset)}, closed=True)
+        rows = accounts.route_rows(accounts.load_blobs(), None, time.time())
+
+        takes_work = accounts.paced_takes_work(rows, dataclasses.replace(spent, fallback=True), time.time())
+
+        assert takes_work == {"team-1": True, "team-1-codex": True}
 
     def test_a_pace_with_a_problem_says_nothing_of_its_accounts(self, tmp_path, monkeypatch):
         self._board(tmp_path, monkeypatch, self._account("team-1", 5.0, 40.0, 3.0))

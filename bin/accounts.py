@@ -48,7 +48,7 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -2280,6 +2280,7 @@ def write_statusline_snapshot(blobs: dict, *, error: str | None) -> dict:
             "burned": round(pace.burned, 2),
             "closed": pace.closed,
             "draining": sorted(map(pool_name, pace.draining)),
+            "fallback": pace.fallback,
             "since": int(pace.since),
             "until": int(pace.day_end),
             "problem": pace.problem,
@@ -2489,6 +2490,9 @@ class Pace:
     standing: dict[str, tuple[float, float, float]] = field(default_factory=dict)
     # The counted accounts in the last hours of their week, which the day's budget never holds back.
     draining: frozenset[str] = frozenset()
+    # The budget is spent and the machine's other accounts are all walled: the pool takes work again
+    # rather than leave it with nowhere to run.
+    fallback: bool = False
 
     @property
     def closed(self) -> bool:
@@ -2499,8 +2503,11 @@ class Pace:
         return self.problem is None and not self.closed
 
     def takes(self, key: str) -> bool:
-        """Whether the pace lets KEY take work: the pool has budget left, or KEY is draining."""
-        return self.problem is None and key in self.labels and (not self.closed or key in self.draining)
+        """Whether the pace lets KEY take work: the pool has budget left, KEY is draining, or no
+        other account can take the work."""
+        if self.problem is not None or key not in self.labels:
+            return False
+        return not self.closed or key in self.draining or self.fallback
 
     def leads(self, row: dict) -> bool:
         return self.takes(row["label"]) and _rate_eligible(row["five_hour"], row["seven_day"])
@@ -2531,8 +2538,11 @@ def paced_drain_s() -> float:
 
 
 def pacing_excludes(pace: Pace | None) -> set[str]:
-    """The paced accounts today's spent budget holds back: all of them but the ones draining."""
-    return set(pace.labels - pace.draining) if pace is not None and pace.closed else set()
+    """The paced accounts today's spent budget holds back: all of them but the ones draining, and
+    none while the machine's other accounts are all walled."""
+    if pace is None or not pace.closed or pace.fallback:
+        return set()
+    return set(pace.labels - pace.draining)
 
 
 def paced_out_codex(pace: Pace | None) -> set[str]:
@@ -2752,6 +2762,12 @@ def pacing_today(rows: list[dict] | None = None, now: float | None = None) -> Pa
             fcntl.flock(lock, fcntl.LOCK_EX)
             ledger = _load_pacing()
             updated, pace = advance_pacing(ledger, paced, now, pacing_zone(), paced_drain_s())
+            others = [
+                row for row in rows
+                if row["label"] not in pace.labels and not row["expired"] and row["label"] not in excludes
+            ]
+            if pace.closed and others and not any(_rate_eligible(row["five_hour"], row["seven_day"]) for row in others):
+                pace = replace(pace, fallback=True)
             if ledger is not None and ledger.get("day") != updated["day"]:
                 with open(PACING_HISTORY_PATH, "a", opener=lambda path, flags: os.open(path, flags, 0o600)) as history:
                     history.write(json.dumps(ledger, sort_keys=True) + "\n")
@@ -2784,6 +2800,11 @@ def describe_pace(pace: Pace, patterns: list[str]) -> str:
     zone = pacing_zone()
     today, day_start, _ = local_day(time.time(), zone)
     draining = ", ".join(sorted(map(pool_name, pace.draining)))
+    if pace.fallback:
+        return (
+            f"{head} — today's budget of {pace.budget:.1f} points is spent ({pace.burned:.1f} burned),"
+            " but no other account can take work, so they take it until one can"
+        )
     if pace.closed:
         return (
             f"{head} — today's budget of {pace.budget:.1f} points is spent ({pace.burned:.1f} burned);"
@@ -4193,6 +4214,8 @@ def pool_flag(key: str, pace: Pace | None) -> str:
         return ""
     if key in pace.draining:
         return "  [paced, draining]"
+    if pace.fallback:
+        return "  [paced, past today's budget]"
     return "  [paced, out for today]" if pace.closed else "  [paced]"
 
 

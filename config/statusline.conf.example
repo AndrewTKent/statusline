@@ -124,6 +124,8 @@
 # name green while it can take work and red once it cannot. Unset, nothing is paced.
 # Andrew, 2026-11-18 2:47pm PST: "we should burn through each of those accounts
 # enough such that we use an squivalent each day".
+# With the budget burned and every other account on the machine walled, they take
+# work again until one of those has room.
 # ACCOUNTS_PACED="acme-team-*"
 # How long before its weekly reset a paced account is drained: it brings all it
 # has left to the day's budget, leads the other paced accounts and keeps taking
