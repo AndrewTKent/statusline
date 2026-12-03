@@ -229,16 +229,25 @@ ACCOUNTS_PACED="acme-team-*"
 - **While the pool has budget left, the paced accounts take work first**, ahead
   of `ACCOUNTS_ROUTE_ORDER`, among those that can take it: a Claude account
   under the 80% five-hour and 90% weekly ceilings, a Codex account the Codex
-  router would route to. First in line is an account whose week ends today,
-  until it has burned its share, since what it leaves is lost at the reset;
-  then the one furthest behind its own share of today, the lowest burn ÷ share,
+  router would route to. First in line is an account that is draining (below),
+  soonest reset first; then the one furthest behind its own share of today, the
+  lowest burn ÷ share,
   so an account the day has not used yet, a Codex one included, takes the work
   next. Ties, and an account with no share, go by soonest weekly reset. A Claude
   launch picks among the Claude accounts; `accounts lead` names the one
   account, Claude or Codex, a launcher that can run either should use. A
   running session moves only at its own wall, as before.
-- **Once the pool's burn reaches its budget the paced accounts take no work
-  until the next local midnight.** New sessions and handoffs go to the
+- **An account in the last 48 hours of its week is drained.** What it leaves at
+  its reset is lost, so it brings all it has left to the day's budget, not an
+  even share; it leads the other paced accounts; and it keeps taking work once
+  the pool's budget is spent, up to the same five-hour and weekly ceilings as
+  any account. `ACCOUNTS_PACED_DRAIN_HOURS` sets the window; `0` turns
+  draining off. The board marks it `[paced, draining]`. Andrew, 2026-12-02
+  7:08pm PST, on a team account that reset with 16 points unused and another a
+  day from its reset with 23 left: "have they been burning down at the right
+  rate eacah day?", "fix that shit".
+- **Once the pool's burn reaches its budget the paced accounts that are not
+  draining take no work until the next local midnight.** New sessions and handoffs go to the
   machine's other accounts, and `accounts lead` names a Codex account only if it
   is not paced. A session running on a paced account moves at its
   next handoff point, after any Workflow in flight finishes, however long that
@@ -257,6 +266,10 @@ ACCOUNTS_PACED="acme-team-*"
   done between two readings shows at the next one, so the cut-off can run past
   the budget by that much. A day that runs over leaves less for the days after,
   and their budgets shrink to match.
+- **Each finished day is kept** as one line of `~/.accounts/pacing-history.jsonl`:
+  that day's ledger, with each account's first and last weekly reading, its
+  share and its reset. A day's burn against its share, and what an account had
+  left at its reset, are read from it.
 - **The day's first reading is kept** in `~/.accounts/pacing.json`, so a
   restart keeps the count. Pacing turned on, or the ledger lost, mid-day budgets
   only the rest of that day. An unreadable ledger is kept aside as

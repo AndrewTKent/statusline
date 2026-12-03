@@ -119,12 +119,17 @@
 # The accounts spent a day's share at a time, as label patterns. Each local day
 # they share one budget, in points of weekly allowance: what each has left,
 # spread evenly to its weekly reset. The pool's alone: one account may burn all
-# of it. While it lasts they take work first, soonest reset first; once it is
-# burned they take none until local midnight. The board draws a paced account's
+# of it. While it lasts they take work first, furthest behind its share first;
+# once it is burned they take none until local midnight. The board draws a paced account's
 # name green while it can take work and red once it cannot. Unset, nothing is paced.
 # Andrew, 2026-11-18 2:47pm PST: "we should burn through each of those accounts
 # enough such that we use an squivalent each day".
 # ACCOUNTS_PACED="acme-team-*"
+# How long before its weekly reset a paced account is drained: it brings all it
+# has left to the day's budget, leads the other paced accounts and keeps taking
+# work once the budget is burned, since what it leaves is lost. Default 48; 0
+# turns draining off.
+# ACCOUNTS_PACED_DRAIN_HOURS=48
 
 # ─── Remote account boards ─────────────────────────────────────────────────
 # Show another machine's account board under this one's. That machine runs the
