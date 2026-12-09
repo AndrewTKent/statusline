@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import termios
 import time
 import uuid
 from datetime import datetime
@@ -46,9 +47,9 @@ SESSION_LIMIT_TEXT = "You've hit your session limit"
 FABLE_LIMIT_TEXT = "You've reached your Fable 5 limit."
 HANDOFF_NOTICE = (
     "The account router moved this session from {old} to {new} ({reason})."
-    " The previous process was stopped: any in-process workflow, subagent or"
-    " background task it owned is gone. Check what was in flight and relaunch"
-    " it; if nothing was, reply in one line and wait."
+    " The previous process was stopped: any in-process workflow or subagent it"
+    " owned is gone. Check what was in flight and relaunch it; if nothing was,"
+    " reply in one line and wait."
 )
 HANDOFF_GRACE_S = 1800
 # Enough moves for the jobs board to count an hour of them on a lane bouncing between walled accounts.
@@ -56,6 +57,11 @@ HANDOFF_TIMES_KEPT = 20
 RESUME_HINT = (
     " Workflows in flight when it stopped: {runs}. Resume each with"
     " Workflow({{scriptPath, resumeFromRunId}}); agents that finished replay from cache."
+)
+LEFT_RUNNING_HINT = (
+    " Its background shells were left running: {shells}. Claude Code reports them"
+    " stopped and sends no completion notice for them, so read each output file and"
+    " check its pid rather than starting it again."
 )
 HANDOFF_REASONS = {
     "session": "session limit",
@@ -66,8 +72,8 @@ HANDOFF_REASONS = {
 HOLD_NOTICE = (
     "The account router held this session from {start} to {end} because no"
     " account had quota left ({reason}). The previous process was stopped: any"
-    " in-process workflow, subagent or background task it owned is gone. Check"
-    " what was in flight and relaunch it; if nothing was, reply in one line and wait."
+    " in-process workflow or subagent it owned is gone. Check what was in flight"
+    " and relaunch it; if nothing was, reply in one line and wait."
 )
 HOLD_LAUNCH_REASON = "no account has quota for this model"
 # Wake after the reset, not on it: the usage API lags the window by a minute or so.
@@ -173,6 +179,16 @@ SYNC_OUTPUT_ON = b"\x1b[?2026h"
 SYNC_OUTPUT_OFF = b"\x1b[?2026l"
 # Erase the screen and the scrollback, then home: the relaunch starts on a blank terminal.
 CLEAR_SCREEN = b"\x1b[2J\x1b[3J\x1b[H"
+# What Claude Code writes to the terminal as it exits (captured from 2.1.322 and 2.1.341), for a hard stop to write in its place.
+CLAUDE_EXIT_SEQUENCE = (
+    b"\x1b[?25h\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[<u\x1b[<u"
+    b"\x1b[?1049l\x1b[>4m\x1b[?2031l\x1b[?2004l\x1b(B\x0f\x1b[0m\x1b[?1016l\x1b[?7h"
+    b"\x1b7\x1b[r\x1b8\x1b]0;\x07"
+)
+# Claude appends a transcript line about 0.1s after making it, 0.5s at most (measured on photon), so a hard
+# stop waits for the transcript to sit this long untouched, and stops anyway at the cap.
+TRANSCRIPT_QUIET_S = 2.0
+TRANSCRIPT_QUIET_CAP_S = 15.0
 
 
 def _usable_claude(path: Path) -> bool:
@@ -492,9 +508,12 @@ def relaunch_message(
     notice: str | None,
     brief_prompt: str | None,
     in_flight: list[dict] | None = None,
+    left_running: list[dict] | None = None,
 ) -> str | None:
     if notice and in_flight:
         notice += resume_hint(in_flight)
+    if notice and left_running:
+        notice += left_running_hint(left_running)
     parts = [part for part in (notice, brief_prompt) if part]
     return " ".join(parts) or None
 
@@ -502,6 +521,13 @@ def relaunch_message(
 def resume_hint(in_flight: list[dict]) -> str:
     runs = ", ".join(f"{run['run_id']} (script {run['script_path']})" for run in in_flight)
     return RESUME_HINT.format(runs=runs)
+
+
+def left_running_hint(shells: list[dict]) -> str:
+    listed = ", ".join(
+        f"task {shell['task']} (pid {shell['pid']}, output {shell['output']})" for shell in shells
+    )
+    return LEFT_RUNNING_HINT.format(shells=listed)
 
 
 def workflow_launches(transcript: Path) -> list[dict]:
@@ -1017,19 +1043,97 @@ def clear_screen() -> bool:
     return True
 
 
-def stop_for_handoff(child: subprocess.Popen) -> None:
+def terminal_mode() -> list | None:
+    """The terminal's mode before Claude puts it in raw mode, for a hard stop to put back."""
+    if not sys.stdin.isatty():
+        return None
+    return termios.tcgetattr(sys.stdin.fileno())
+
+
+def restore_terminal(tty_mode: list | None) -> None:
+    if tty_mode is not None:
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, tty_mode)
+    if not sys.stdout.isatty():
+        return
+    try:
+        os.write(sys.stdout.fileno(), CLAUDE_EXIT_SEQUENCE)
+    except OSError:
+        return
+
+
+def wait_for_quiet_transcript(transcript: Path | None) -> None:
+    if transcript is None:
+        return
+    deadline = time.time() + TRANSCRIPT_QUIET_CAP_S
+    while time.time() < deadline:
+        try:
+            idle = time.time() - transcript.stat().st_mtime
+        except OSError:
+            return
+        if idle >= TRANSCRIPT_QUIET_S:
+            return
+        time.sleep(0.1)
+
+
+def child_pids(pid: int) -> list[int]:
+    listing = subprocess.run(
+        ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=False
+    ).stdout
+    return [
+        int(fields[0])
+        for fields in (line.split() for line in listing.splitlines())
+        if len(fields) == 2 and fields[1] == str(pid)
+    ]
+
+
+def stdout_target(pid: int, proc: Path = Path("/proc")) -> str | None:
+    if proc.is_dir():
+        try:
+            return os.readlink(proc / str(pid) / "fd" / "1")
+        except OSError:
+            return None
+    # macOS has no /proc.
+    listing = subprocess.run(
+        ["lsof", "-a", "-p", str(pid), "-d", "1", "-Fn"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    names = [line[1:] for line in listing.splitlines() if line.startswith("n")]
+    return names[0] if names else None
+
+
+def background_shells(pid: int) -> list[dict]:
+    """Claude's background shells: its child processes writing to a task's output file."""
+    shells = []
+    for shell_pid in child_pids(pid):
+        output = stdout_target(shell_pid)
+        if output is None or not output.endswith(".output") or Path(output).parent.name != "tasks":
+            continue
+        shells.append({"pid": shell_pid, "task": Path(output).stem, "output": output})
+    return shells
+
+
+def stop_for_handoff(
+    child: subprocess.Popen,
+    transcript: Path | None,
+    tty_mode: list | None,
+) -> list[dict]:
+    """Stop the Claude process alone and name the background shells it leaves running."""
+    # Claude's own exit kills every background shell it started, so it never runs: the router lets
+    # the transcript's queued lines land, kills the process outright, and restores the terminal itself.
+    wait_for_quiet_transcript(transcript)
+    shells = background_shells(child.pid)
     synchronized = set_synchronized_output(True)
     try:
-        child.terminate()
-        try:
-            child.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
+        child.kill()
+        child.wait()
+        restore_terminal(tty_mode)
         clear_screen()
     finally:
         if synchronized:
             set_synchronized_output(False)
+    return shells
 
 
 def run_passthrough(binary: str, args: list[str]) -> int:
@@ -1137,6 +1241,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
     if os.environ.pop("ACCOUNTS_ROUTER_OUTPUT_FROZEN", "") == "1":
         set_synchronized_output(False)
     accounts_loaded_mtime = accounts_mtime()
+    tty_mode = terminal_mode()
     try:
         while True:
             if waiting_mode_generation is not None:
@@ -1305,7 +1410,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
                 if hard_limit_reached and (not session_id or limit_route is None):
                     if not hold_for_reset and os.environ.get("ACCOUNTS_STRICT_QUOTA") != "1":
                         continue
-                    stop_for_handoff(child)
+                    left_running = stop_for_handoff(child, transcript_path, tty_mode)
                     if hold_for_reset and session_id:
                         held = hold_for_route(
                             limit_family,
@@ -1332,6 +1437,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
                                 hold_notice(held_from, time.time(), hold_reason(hard_limit_kind)),
                                 brief_prompt,
                                 in_flight_workflows(session_id),
+                                left_running,
                             ),
                         )
                         selected = next_profile
@@ -1619,7 +1725,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
                         continue
                 pending_since = None
                 applied_mode_generation = move_generation
-                stop_for_handoff(child)
+                left_running = stop_for_handoff(child, transcript_path, tty_mode)
                 if working_directory() is None:
                     print(removed_directory_notice(session_id), file=sys.stderr)
                     return 1
@@ -1640,6 +1746,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
                         else None,
                         brief_prompt,
                         in_flight,
+                        left_running,
                     ),
                 )
                 selected = next_profile
