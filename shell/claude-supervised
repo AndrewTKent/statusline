@@ -2,6 +2,11 @@
 # Sole entrypoint for every `claude` launch: route through the account
 # router, falling back to the newest native binary if the router can't run.
 
+# Sessions run in bypass permissions mode; this also lifts Claude Code's own rm prompt, which only
+# the launch environment can turn off. An explicit value from the caller is kept.
+: "${CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS:=1}"
+export CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS
+
 router="$HOME/.local/bin/claude-router"
 if [ -x "$router" ] && command -v python3 >/dev/null 2>&1; then
     exec "$router" "$@"
