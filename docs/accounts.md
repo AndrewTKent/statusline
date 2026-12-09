@@ -529,11 +529,21 @@ lane    agent · 29 PRs · #8882 #8879 #8878 #8877 #8680 #8594 #8593 #8283 #8218
 A cross-account move stops the running process and relaunches it on `--resume`.
 Claude Code adds "Continue from where you left off." only when the transcript
 ends mid-turn, so a session that was idle between turns never learns it moved —
-and any in-process workflow, subagent or background task died with the old
-process. The relaunch carries a first message naming the accounts, the reason,
-and what was lost, so an unattended session can restart what was in flight.
+and any in-process workflow or subagent died with the old process. The relaunch
+carries a first message naming the accounts, the reason, and what was lost, so
+an unattended session can restart what was in flight.
 `ACCOUNTS_HANDOFF_NOTICE=0` turns it off; the setting is read at each handoff. A
 session with no transcript to resume never gets one.
+
+The stop ends the Claude process alone. Claude Code's own exit, on the SIGTERM a
+graceful stop sends, kills every background shell the session started, builds
+and test runs included, so the supervisor never lets it run: it waits for the
+transcript to sit untouched for 2 seconds (Claude appends a line up to half a
+second after making it; at most 15 seconds), sends SIGKILL to that one process,
+and writes the terminal reset Claude would have written. The background shells
+keep running and keep writing their output files. Claude Code marks them stopped
+on resume and sends no completion notice for them, so the notice names each one
+left running, by task id, pid and output file.
 
 Claude Code will not start in a directory that no longer exists, but a running
 session keeps working after its directory is removed (a lane that cleaned up its

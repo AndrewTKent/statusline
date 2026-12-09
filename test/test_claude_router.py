@@ -4,7 +4,9 @@ import os
 import select
 import subprocess
 import sys
+import termios
 import time
+import tty
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -777,7 +779,7 @@ def test_api_session_limit_hands_off_the_same_conversation(
     )
     monkeypatch.setattr(claude_router.subprocess, "Popen", launch)
     monkeypatch.setattr(claude_router.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _child: None)
+    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
     monkeypatch.setattr(
         claude_router,
         "set_synchronized_output",
@@ -932,7 +934,7 @@ def test_session_limit_route_is_recomputed_until_a_later_set_target_exists(
         launch,
     )
     monkeypatch.setattr(claude_router.time, "sleep", sleep)
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _child: None)
+    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
     monkeypatch.setattr(
         claude_router,
         "set_synchronized_output",
@@ -1084,7 +1086,7 @@ def test_continue_catches_a_limit_written_before_the_session_id_is_known(
         lambda _path: {"session_id": session_id, "model": "Fable 5"},
     )
     monkeypatch.setattr(claude_router.subprocess, "Popen", launch)
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _child: None)
+    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
     monkeypatch.setattr(
         claude_router,
         "set_synchronized_output",
@@ -1109,26 +1111,60 @@ def test_rendered_model_name_maps_to_a_cli_alias():
     assert claude_router.model_name([], "Fable 5.max") == "fable"
 
 
-def test_handoff_finishes_synchronized_output_before_returning(monkeypatch):
-    events = []
+# Claude Code's own exit, on the SIGTERM a graceful stop sends, kills every background shell it started.
+FAKE_CLAUDE_WITH_A_SHELL = """\
+import os, signal, subprocess, sys, time
+from pathlib import Path
+work = Path(sys.argv[1])
+(work / "tasks").mkdir()
+with (work / "tasks" / "b7task.output").open("w") as output:
+    shell = subprocess.Popen(["sleep", "600"], stdout=output, start_new_session=True)
+(work / "shell.pid").write_text(str(shell.pid))
+signal.signal(signal.SIGTERM, lambda *_: (os.killpg(shell.pid, signal.SIGTERM), sys.exit(0)))
+(work / "ready").touch()
+while True:
+    time.sleep(1)
+"""
 
-    class Child:
-        def terminate(self):
-            events.append("terminate")
 
-        def wait(self, timeout=None):
-            events.append(("wait", timeout))
+def running(pid):
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return state.returncode == 0 and not state.stdout.strip().startswith("Z")
 
-    monkeypatch.setattr(
-        claude_router,
-        "set_synchronized_output",
-        lambda enabled: events.append("sync-on" if enabled else "sync-off") or True,
-    )
-    monkeypatch.setattr(claude_router, "clear_screen", lambda: events.append("clear") or True)
 
-    claude_router.stop_for_handoff(Child())
+@pytest.fixture
+def claude_with_a_shell(tmp_path):
+    script = tmp_path / "fake-claude.py"
+    script.write_text(FAKE_CLAUDE_WITH_A_SHELL)
+    child = subprocess.Popen([sys.executable, str(script), str(tmp_path)])
+    deadline = time.monotonic() + 10
+    while not (tmp_path / "ready").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    shell_pid = int((tmp_path / "shell.pid").read_text())
+    yield child, shell_pid, tmp_path / "tasks" / "b7task.output"
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    if running(shell_pid):
+        os.kill(shell_pid, 9)
 
-    assert events == ["sync-on", "terminate", ("wait", 5), "clear", "sync-off"]
+
+def test_handoff_leaves_the_sessions_background_shells_running(claude_with_a_shell):
+    child, shell_pid, _output = claude_with_a_shell
+
+    claude_router.stop_for_handoff(child, None, None)
+
+    assert child.poll() is not None
+    assert running(shell_pid)
+
+
+def test_handoff_names_each_background_shell_it_left_running(claude_with_a_shell):
+    child, shell_pid, output = claude_with_a_shell
+
+    left = claude_router.stop_for_handoff(child, None, None)
+
+    assert left == [{"pid": shell_pid, "task": "b7task", "output": str(output)}]
 
 
 def test_synchronized_output_emits_dec_control_bytes_on_a_pty(monkeypatch):
@@ -1148,38 +1184,113 @@ def test_synchronized_output_emits_dec_control_bytes_on_a_pty(monkeypatch):
         os.close(master_fd)
 
 
-def test_handoff_brackets_timeout_kill_cleanup_on_a_pty(monkeypatch):
+def test_handoff_restores_the_terminal_claude_leaves_raw_on_a_pty(monkeypatch):
     master_fd, slave_fd = os.openpty()
     stdout = os.fdopen(slave_fd, "w", closefd=False)
+    stdin = os.fdopen(slave_fd, "r", closefd=False)
 
     class Child:
-        def terminate(self):
-            os.write(slave_fd, b"terminate")
-
-        def wait(self, timeout=None):
-            os.write(slave_fd, b"wait")
-            if timeout is not None:
-                raise subprocess.TimeoutExpired("claude", timeout)
+        pid = 0
 
         def kill(self):
-            os.write(slave_fd, b"kill")
+            pass
+
+        def terminate(self):
+            pass
+
+        def wait(self):
+            pass
 
     try:
         monkeypatch.setattr(sys, "stdout", stdout)
+        monkeypatch.setattr(sys, "stdin", stdin)
+        monkeypatch.setattr(claude_router, "background_shells", lambda _pid: [])
+        mode = claude_router.terminal_mode()
+        tty.setraw(slave_fd)
 
-        claude_router.stop_for_handoff(Child())
+        claude_router.stop_for_handoff(Child(), None, mode)
 
+        assert termios.tcgetattr(slave_fd) == mode
         expected = (
             claude_router.SYNC_OUTPUT_ON
-            + b"terminatewaitkillwait"
+            + claude_router.CLAUDE_EXIT_SEQUENCE
             + claude_router.CLEAR_SCREEN
             + claude_router.SYNC_OUTPUT_OFF
         )
         assert read_exact(master_fd, len(expected)) == expected
     finally:
+        stdin.close()
         stdout.close()
         os.close(slave_fd)
         os.close(master_fd)
+
+
+class TranscriptClock:
+    def __init__(self, transcript, writes_until):
+        self.now = 1000.0
+        self.transcript = transcript
+        self.writes_until = writes_until
+        os.utime(transcript, (self.now, self.now))
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.now < self.writes_until:
+            os.utime(self.transcript, (self.now, self.now))
+
+
+def test_handoff_waits_for_the_transcript_to_settle(tmp_path, monkeypatch):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("{}\n")
+    clock = TranscriptClock(transcript, writes_until=1003.0)
+    killed_at = []
+
+    class Child:
+        pid = 0
+
+        def kill(self):
+            killed_at.append(clock.now)
+
+        def terminate(self):
+            killed_at.append(clock.now)
+
+        def wait(self):
+            pass
+
+    monkeypatch.setattr(claude_router.time, "time", clock.time)
+    monkeypatch.setattr(claude_router.time, "sleep", clock.sleep)
+    monkeypatch.setattr(claude_router, "background_shells", lambda _pid: [])
+
+    claude_router.stop_for_handoff(Child(), transcript, None)
+
+    assert killed_at == [pytest.approx(1003.0 + claude_router.TRANSCRIPT_QUIET_S, abs=0.15)]
+
+
+def test_handoff_stops_a_session_whose_transcript_never_settles(tmp_path, monkeypatch):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("{}\n")
+    clock = TranscriptClock(transcript, writes_until=float("inf"))
+    monkeypatch.setattr(claude_router.time, "time", clock.time)
+    monkeypatch.setattr(claude_router.time, "sleep", clock.sleep)
+
+    claude_router.wait_for_quiet_transcript(transcript)
+
+    assert clock.now <= 1000.0 + claude_router.TRANSCRIPT_QUIET_CAP_S + 0.15
+
+
+def test_a_shells_output_file_is_read_from_lsof_where_there_is_no_proc(tmp_path, monkeypatch):
+    calls = []
+
+    def run(args, **_kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="p4242\nf1\nn/tmp/s/tasks/b9.output\n")
+
+    monkeypatch.setattr(claude_router.subprocess, "run", run)
+
+    assert claude_router.stdout_target(4242, proc=tmp_path / "no-proc") == "/tmp/s/tasks/b9.output"
+    assert calls == [["lsof", "-a", "-p", "4242", "-d", "1", "-Fn"]]
 
 
 def test_running_supervisor_ignores_advisory_quota_changes(monkeypatch):
@@ -1340,7 +1451,7 @@ def test_hard_session_limit_keeps_ui_open_unless_strict(
     monkeypatch.setattr(
         claude_router,
         "stop_for_handoff",
-        lambda child: stopped.append(child),
+        lambda child, *_: stopped.append(child) or [],
     )
 
     assert claude_router.run_supervised(
@@ -1432,7 +1543,7 @@ def test_opt_in_hard_session_limit_resumes_on_a_safe_account(monkeypatch):
     monkeypatch.setattr(
         claude_router,
         "stop_for_handoff",
-        lambda child: stopped.append(child),
+        lambda child, *_: stopped.append(child) or [],
     )
 
     assert claude_router.run_supervised("/real/claude", []) == 0
@@ -1538,7 +1649,7 @@ def test_running_supervisor_retries_an_unavailable_human_route(
     )
     monkeypatch.setattr(claude_router.subprocess, "Popen", launch)
     monkeypatch.setattr(claude_router.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _child: None)
+    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
 
     assert claude_router.run_supervised("/real/claude", []) == 0
     assert route_attempts == 2
@@ -2705,7 +2816,7 @@ def test_fable_mode_keeps_a_live_sonnet_switch(monkeypatch, tmp_path):
         lambda _path: {"session_id": session_id, "model": "Sonnet 4.5"},
     )
     monkeypatch.setattr(
-        claude_router, "stop_for_handoff", lambda child: handoffs.append(child)
+        claude_router, "stop_for_handoff", lambda child, *_: handoffs.append(child) or []
     )
     _pin_test_harness(monkeypatch, session_id, selections)
 
@@ -2752,7 +2863,7 @@ def test_reissued_fable_mode_promotes_a_pinned_session(monkeypatch):
         "read_router_state",
         lambda _path: {"session_id": session_id, "model": "Sonnet 4.5"},
     )
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _child: None)
+    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
     _pin_test_harness(monkeypatch, session_id, selections)
 
     assert claude_router.run_supervised("/real/claude", []) == 0
@@ -2760,6 +2871,60 @@ def test_reissued_fable_mode_promotes_a_pinned_session(monkeypatch):
     assert len(launches) == 2
     assert claude_router.option_value(launches[1], "--model") == "fable"
     assert launches[1][-2:] == ["--session-id", session_id]
+
+
+def test_a_relaunch_tells_the_session_which_background_shells_kept_running(
+    monkeypatch, tmp_path
+):
+    session_id = str(uuid.uuid4())
+    launches = []
+    generations = []
+    transcript = tmp_path / f"{session_id}.jsonl"
+    transcript.write_text('{"type":"user"}\n')
+
+    class Child:
+        def __init__(self, running):
+            self.running = running
+
+        def poll(self):
+            return None if self.running else 0
+
+        def wait(self):
+            return 0
+
+    def load_mode_snapshot():
+        generations.append(True)
+        generation = (1, 1) if len(generations) < 3 else (2, 2)
+        return {"mode": "fable", "label": None}, generation
+
+    monkeypatch.setenv("ACCOUNTS_HANDOFF_NOTICE", "1")
+    monkeypatch.setattr(claude_router.accounts, "load_mode_snapshot", load_mode_snapshot)
+    monkeypatch.setattr(
+        claude_router.subprocess,
+        "Popen",
+        lambda command, **kwargs: launches.append(command)
+        or Child(running=len(launches) == 1),
+    )
+    monkeypatch.setattr(
+        claude_router,
+        "read_router_state",
+        lambda _path: {"session_id": session_id, "model": "Sonnet 4.5"},
+    )
+    monkeypatch.setattr(
+        claude_router,
+        "stop_for_handoff",
+        lambda *_: [{"pid": 42, "task": "b7", "output": "/t/tasks/b7.output"}],
+    )
+    _pin_test_harness(monkeypatch, session_id, [])
+    monkeypatch.setattr(claude_router, "session_transcript_path", lambda _s: transcript)
+
+    assert claude_router.run_supervised("/real/claude", []) == 0
+
+    assert launches[1][-1].endswith(
+        " Its background shells were left running: task b7 (pid 42, output /t/tasks/b7.output)."
+        " Claude Code reports them stopped and sends no completion notice for them, so read"
+        " each output file and check its pid rather than starting it again."
+    )
 
 
 def test_router_imposed_opus_fallback_still_recovers_to_fable(monkeypatch):
@@ -2817,7 +2982,7 @@ def test_router_imposed_opus_fallback_still_recovers_to_fable(monkeypatch):
     monkeypatch.setattr(
         claude_router, "set_synchronized_output", lambda _e: False
     )
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _c: None)
+    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
     monkeypatch.setattr(
         claude_router.subprocess,
         "Popen",
@@ -2905,7 +3070,7 @@ def test_live_switch_back_to_fable_clears_the_pin(monkeypatch):
         claude_router, "set_synchronized_output", lambda _e: False
     )
     monkeypatch.setattr(
-        claude_router, "stop_for_handoff", lambda c: handoffs.append(c)
+        claude_router, "stop_for_handoff", lambda c, *_: handoffs.append(c) or []
     )
     monkeypatch.setattr(
         claude_router.subprocess,
@@ -2963,7 +3128,7 @@ def test_live_pane_pin_handoffs_only_this_supervisor_and_resumes_session(monkeyp
         lambda command, **kwargs: launches.append(command) or Child(len(launches) == 1),
     )
     monkeypatch.setattr(claude_router, "read_router_state", lambda _path: {"session_id": session_id})
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _child: None)
+    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
     _pin_test_harness(monkeypatch, session_id, selections)
     monkeypatch.setattr(
         claude_router.accounts,
@@ -3009,7 +3174,7 @@ def test_global_generation_change_on_the_current_account_keeps_the_child_running
         or Child(len(launches) == 1),
     )
     monkeypatch.setattr(claude_router, "read_router_state", lambda _path: {"session_id": session_id})
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _child: None)
+    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
     monkeypatch.setattr(
         claude_router, "write_policy_scope", lambda _path, scope: scopes.append(scope)
     )
@@ -3054,7 +3219,7 @@ def test_reissued_fable_mode_on_the_current_fable_account_keeps_the_child_runnin
         or Child(len(launches) == 1),
     )
     monkeypatch.setattr(claude_router, "read_router_state", lambda _path: {"session_id": session_id})
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _child: None)
+    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
     monkeypatch.setattr(claude_router, "write_policy_scope", lambda _path, _scope: None)
     _pin_test_harness(monkeypatch, session_id, [])
     monkeypatch.setattr(claude_router.accounts, "select_profile", lambda **kwargs: first)
@@ -3109,7 +3274,7 @@ def test_global_auto_change_applies_the_global_selection(monkeypatch):
         lambda command, **kwargs: launches.append(command) or Child(len(launches) == 1),
     )
     monkeypatch.setattr(claude_router, "read_router_state", lambda _path: {"session_id": session_id})
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _child: None)
+    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
     _pin_test_harness(monkeypatch, session_id, selections)
     monkeypatch.setattr(claude_router.accounts, "select_profile", select_profile)
 
@@ -3184,7 +3349,7 @@ def _fallback_harness(monkeypatch, session_id, mode, ticks):
         lambda command, **kwargs: launches.append((command, kwargs)) or Child(),
     )
     monkeypatch.setattr(
-        claude_router, "stop_for_handoff", lambda child: handoffs.append(child)
+        claude_router, "stop_for_handoff", lambda child, *_: handoffs.append(child) or []
     )
     monkeypatch.setattr(
         claude_router.accounts, "handoff_target", lambda *_a, **_k: None
@@ -4720,10 +4885,11 @@ def _removed_directory_harness(
         claude_router, "write_policy_scope", lambda _path, scope: scopes.append(scope)
     )
 
-    def stop(child):
+    def stop(child, *_):
         stopped.append(child)
         if removed_on == "stop":
             remove_lane()
+        return []
 
     monkeypatch.setattr(claude_router, "stop_for_handoff", stop)
     return stopped, scopes, polls
@@ -4984,9 +5150,7 @@ def fake_hold_board(monkeypatch, clock, routes, resets=None):
 
 
 class TestHoldForReset:
-    def test_a_hard_limit_with_no_route_holds_and_resumes_with_the_hold_notice(
-        self, tmp_path, monkeypatch
-    ):
+    def hold_and_resume(self, tmp_path, monkeypatch, left_running):
         session_id = str(uuid.uuid4())
         transcript = tmp_path / ".claude" / "projects" / "-w" / f"{session_id}.jsonl"
         transcript.parent.mkdir(parents=True)
@@ -5036,16 +5200,38 @@ class TestHoldForReset:
             "read_router_state",
             lambda _path: {"session_id": session_id, "model": "Opus 5"},
         )
-        monkeypatch.setattr(claude_router, "stop_for_handoff", lambda _child: None)
+        monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: left_running)
         seeded = []
         monkeypatch.setattr(claude_router, "seed_router_state", lambda _path, times, *_a: seeded.append(list(times)))
 
         assert claude_router.run_supervised("/real/claude", ["brief"]) == 0
-        relaunch = launches[1][1:]
+        return launches[1][1:], seeded
+
+    def test_a_hard_limit_with_no_route_holds_and_resumes_with_the_hold_notice(
+        self, tmp_path, monkeypatch
+    ):
+        relaunch, seeded = self.hold_and_resume(tmp_path, monkeypatch, [])
+
         assert claude_router.prompt_arg_index(relaunch) == len(relaunch) - 1
         assert relaunch[-1].startswith("The account router held this session from ")
         assert "(session limit)" in relaunch[-1]
         assert [len(times) for times in seeded] == [0, 1]
+
+    def test_a_held_session_hears_which_background_shells_kept_running(
+        self, tmp_path, monkeypatch
+    ):
+        shell = {"pid": 42, "task": "b7", "output": "/t/tasks/b7.output"}
+        heard = []
+        monkeypatch.setattr(
+            claude_router,
+            "relaunch_message",
+            lambda notice, brief, in_flight=None, left_running=None: heard.append(left_running)
+            or "relaunched",
+        )
+
+        self.hold_and_resume(tmp_path, monkeypatch, [shell])
+
+        assert heard == [[shell]]
 
     def test_the_hold_wakes_after_the_soonest_reset_by_the_margin(self, monkeypatch):
         monkeypatch.setattr(claude_router.accounts, "next_routable_at", lambda **_kw: 1300.0)
