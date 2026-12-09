@@ -117,6 +117,33 @@ def test_supervised_launcher_executes_the_router(tmp_path):
     assert output.read_text().splitlines() == ["--resume", "session-id"]
 
 
+def _launched_rm_prompt_variable(tmp_path, **env):
+    home = tmp_path / "home"
+    router = home / ".local/bin/claude-router"
+    output = tmp_path / "env.txt"
+    router.parent.mkdir(parents=True)
+    router.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s' \"${{CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS-unset}}\" > {output}\n"
+    )
+    router.chmod(0o755)
+    base = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"}
+    subprocess.run(
+        [REPO / "shell/claude-supervised"],
+        env={**base, "HOME": str(home), **env},
+        check=True,
+    )
+    return output.read_text()
+
+
+def test_supervised_launcher_turns_off_the_rm_prompt(tmp_path):
+    assert _launched_rm_prompt_variable(tmp_path) == "1"
+
+
+def test_supervised_launcher_keeps_the_callers_rm_prompt_choice(tmp_path):
+    assert _launched_rm_prompt_variable(tmp_path, CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS="0") == "0"
+
+
 def _blob(token):
     return json.dumps(
         {
