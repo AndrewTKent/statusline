@@ -561,6 +561,32 @@ def declared_labels(blobs: dict | None = None) -> set[str]:
     return conf_labels | set(blobs.get("accounts") or {})
 
 
+LEAD_PREFERENCES = ("auto", "codex", "claude")
+
+
+def lead_preference() -> str:
+    """ACCOUNTS_PREFER: the kind of account `accounts lead` puts first; anything else is auto."""
+    value = _conf_var("ACCOUNTS_PREFER").strip()
+    return value if value in LEAD_PREFERENCES else "auto"
+
+
+def set_conf_var(name: str, value: str) -> None:
+    """Write NAME=VALUE in place of every NAME= line, or append it. Every other byte is kept."""
+    try:
+        lines = CONF_PATH.read_text().splitlines(keepends=True)
+    except FileNotFoundError:
+        lines = []
+    line = f"{name}={value}\n"
+    if any(existing.startswith(f"{name}=") for existing in lines):
+        lines = [line if existing.startswith(f"{name}=") else existing for existing in lines]
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(line)
+    CONF_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONF_PATH.write_text("".join(lines))
+
+
 def set_conf_label_token(label: str, token: str | None) -> None:
     """Put TOKEN in place of LABEL's token on the ACCOUNT_LABELS line, or drop
     LABEL's token when TOKEN is None. Every other byte of the file is kept."""
@@ -4223,7 +4249,7 @@ def cmd_status(_args) -> None:
     rows, pace, order = _status_board()
     tag, next_general, next_fable = _next_routes(rows, pace, order)
     print(
-        f"mode: {tag}   general: {next_general or '(none free)'}"
+        f"mode: {tag}   prefer: {lead_preference()}   general: {next_general or '(none free)'}"
         f"   fable: {next_fable or '(none free)'}"
     )
     print(f"order: {describe_route_order(order)}")
@@ -4260,28 +4286,53 @@ def _short_of_walls(row: dict) -> bool:
     return all(pct is None or pct < 100 for pct in (row["five_hour"], row["seven_day"]))
 
 
-def new_work_lead(rows: list[dict], pace: Pace | None, order: list[str]) -> str:
-    """Where new work on this machine goes now: the paced lead while the pool has budget, else
-    the general route if it has room, else a Codex account with room that is not paced out."""
-    codex_rows = [] if pace is None else codex_paced_rows(paced_patterns(), time.time())
-    lead = paced_lead(rows, codex_rows, pace)
-    if lead is not None:
-        return lead
+def _claude_lead(rows: list[dict], pace: Pace | None, order: list[str]) -> str | None:
+    """The general route if it has room: the board already puts the paced accounts that can take
+    work first and leaves out the ones paced out."""
     _, general, _ = _next_routes(rows, pace, order)
     row = next((row for row in rows if row["label"] == general), None)
     if row is not None and _short_of_walls(row):
         return f"claude {general}"
+    return None
+
+
+def _codex_lead(codex_rows: list[dict], pace: Pace | None) -> str | None:
+    """The paced Codex account first in line, else a Codex account with room that is not paced out."""
+    lead = paced_lead([], codex_rows, pace)
+    if lead is not None:
+        return lead
     codex = codex_accounts.pick_account(
         codex_accounts.load_registry(),
         codex_accounts.load_usage(),
         codex_accounts.load_mode(),
         avoid=paced_out_codex(pace),
     )
-    return "none" if codex is None else f"codex {codex}"
+    return None if codex is None else f"codex {codex}"
+
+
+def new_work_lead(rows: list[dict], pace: Pace | None, order: list[str]) -> str:
+    """Where new work on this machine goes now. auto: the paced lead while the pool has budget,
+    else Claude, else Codex. codex or claude: that kind first, the other only when it has no
+    account that can take the work."""
+    codex_rows = [] if pace is None else codex_paced_rows(paced_patterns(), time.time())
+    preference = lead_preference()
+    if preference == "codex":
+        lead = _codex_lead(codex_rows, pace) or _claude_lead(rows, pace, order)
+    elif preference == "claude":
+        lead = _claude_lead(rows, pace, order) or _codex_lead(codex_rows, pace)
+    else:
+        lead = paced_lead(rows, codex_rows, pace) or _claude_lead(rows, pace, order) or _codex_lead(codex_rows, pace)
+    return lead or "none"
 
 
 def cmd_lead(_args) -> None:
     print(new_work_lead(*_status_board()))
+
+
+def cmd_prefer(args) -> None:
+    if args.kind is not None:
+        set_conf_var("ACCOUNTS_PREFER", args.kind)
+    print(f"prefer: {lead_preference()}")
 
 
 def _fmt_pct(value: float | None, stale: bool) -> str:
@@ -4382,6 +4433,12 @@ def build_parser() -> argparse.ArgumentParser:
         "lead",
         help="where new work on this machine goes now: claude <label>, codex <label> or none",
     ).set_defaults(fn=cmd_lead)
+    p_prefer = sub.add_parser(
+        "prefer",
+        help="which kind of account new work tries first: codex, claude or auto; bare prints it",
+    )
+    p_prefer.add_argument("kind", nargs="?", choices=LEAD_PREFERENCES)
+    p_prefer.set_defaults(fn=cmd_prefer)
 
     p_schedule = sub.add_parser(
         "schedule", help="view or change when the board shows which local accounts"
