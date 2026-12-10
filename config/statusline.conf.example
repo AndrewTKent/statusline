@@ -132,6 +132,10 @@
 # work once the budget is burned, since what it leaves is lost. Default 48; 0
 # turns draining off.
 # ACCOUNTS_PACED_DRAIN_HOURS=48
+# Which kind of account `accounts lead` names first: codex, claude or auto
+# (default: the paced lead, then Claude, then Codex). The other kind takes work
+# only when the preferred one has no account that can. Set with `accounts prefer`.
+# ACCOUNTS_PREFER=auto
 
 # ─── Remote account boards ─────────────────────────────────────────────────
 # Show another machine's account board under this one's. That machine runs the

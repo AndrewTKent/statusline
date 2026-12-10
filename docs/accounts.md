@@ -76,6 +76,7 @@ count the status line shows.
 | `accounts fable` | Switch live supervised sessions to Fable while headroom is available |
 | `accounts status` | Mode, the route order, per-account 5h/7d/Fable headroom + ⚠login flags |
 | `accounts lead` | One line naming where new work on this machine goes now, Claude or Codex: `claude <label>`, `codex <label>` or `none` |
+| `accounts prefer [codex\|claude\|auto]` | Set which kind of account `accounts lead` tries first, writing `ACCOUNTS_PREFER` into `~/.claude/statusline.conf`, and print `prefer: <kind>`; bare, print it |
 | `accounts schedule` | List the board schedule's windows and what the board shows now |
 | `accounts schedule add <days> [HH:MM-HH:MM] [--show all\|<label,...>]` | Add a window: days such as `sat,sun` or `mon-fri`, hours in the board's zone (all day when omitted), and the local accounts it shows (`all` by default). The first window holding the current day and time decides the board; outside every window `ACCOUNTS_HIDE_OTHERS` and `ACCOUNTS_HIDE` apply |
 | `accounts schedule remove <n>` / `accounts schedule clear` | Remove one window, or all of them |
@@ -316,6 +317,13 @@ ACCOUNTS_PACED="acme-team-*"
   router would pick, leaving out a paced-out one; otherwise `none`. With
   `ACCOUNTS_PACED` unset that is: Claude when it has room, else Codex when it
   has room.
+- `ACCOUNTS_PREFER` (`accounts prefer`) changes that order. `codex`: the paced
+  Codex account first in line, else the Codex account the router would pick,
+  and Claude, by the same steps as above, only when no Codex account can take
+  the work. `claude`: Claude first by those steps, and Codex only when no
+  Claude account can. `auto`, the default, is the order above. Pacing still
+  decides which accounts can take work; the preference picks among them.
+  `accounts status` shows it on its first line as `prefer: <kind>`.
 
 ## Naming this machine
 

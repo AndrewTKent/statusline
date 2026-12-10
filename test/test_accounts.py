@@ -1856,6 +1856,63 @@ class TestPacedRouting:
 
         assert self._lead(capsys) == lead
 
+    @pytest.mark.parametrize(
+        ("prefer", "max_1", "codex_week", "paced", "lead"),
+        [
+            ("codex", (10.0, 10.0), 0.0, False, "codex team-1"),
+            ("codex", (10.0, 10.0), 100.0, False, "claude max-1"),
+            ("claude", (10.0, 10.0), 0.0, True, "claude max-1"),
+            ("claude", (100.0, 10.0), 0.0, False, "codex team-1"),
+        ],
+        ids=["codex-first", "codex-walled-goes-to-claude", "claude-first", "claude-walled-goes-to-codex"],
+    )
+    def test_the_preference_names_which_kind_leads(
+        self, tmp_path, monkeypatch, capsys, prefer, max_1, codex_week, paced, lead
+    ):
+        self._board(
+            tmp_path,
+            monkeypatch,
+            self._account("max-1", *max_1, 3.0),
+            conf=f'ACCOUNTS_PACED="team-*"\nACCOUNTS_PREFER={prefer}\n',
+            codex={"team-1": self._codex(codex_week, 6.0)},
+        )
+        pace = paced and self._pace({"codex:team-1": (0.0, 4.0, time.time() + 3 * DAY)})
+        monkeypatch.setattr(accounts, "pacing_today", lambda rows=None, now=None: pace or None)
+
+        assert self._lead(capsys) == lead
+
+    @pytest.mark.parametrize(
+        ("conf", "kind", "written", "printed"),
+        [
+            ("ACCOUNTS_PINS=0\nACCOUNTS_PREFER=claude\n", "codex", "ACCOUNTS_PINS=0\nACCOUNTS_PREFER=codex\n", "prefer: codex\n"),
+            ("ACCOUNTS_PINS=0", "claude", "ACCOUNTS_PINS=0\nACCOUNTS_PREFER=claude\n", "prefer: claude\n"),
+            ("ACCOUNTS_PREFER=Codex\n", None, "ACCOUNTS_PREFER=Codex\n", "prefer: auto\n"),
+        ],
+        ids=["replaces-the-line", "appends-the-line", "bare-reads-an-unknown-value-as-auto"],
+    )
+    def test_prefer_writes_the_conf_and_prints_what_it_reads_back(self, tmp_path, monkeypatch, capsys, conf, kind, written, printed):
+        monkeypatch.setattr(accounts, "CONF_PATH", tmp_path / "statusline.conf")
+        accounts.CONF_PATH.write_text(conf)
+        monkeypatch.setattr(accounts, "retire_legacy_route_agent", lambda: None)
+
+        accounts.main(["prefer"] + ([kind] if kind else []))
+
+        assert (accounts.CONF_PATH.read_text(), capsys.readouterr().out) == (written, printed)
+
+    def test_codex_first_takes_the_paced_codex_account_first_in_line(self, tmp_path, monkeypatch, capsys):
+        self._board(
+            tmp_path,
+            monkeypatch,
+            self._account("max-1", 10.0, 10.0, 3.0),
+            conf='ACCOUNTS_PACED="team-*"\nACCOUNTS_PREFER=codex\n',
+            codex={"team-1": self._codex(0.0, 6.0), "team-2": self._codex(40.0, 6.0)},
+        )
+        reset = time.time() + 3 * DAY
+        pace = self._pace({"codex:team-1": (2.0, 4.0, reset), "codex:team-2": (0.0, 4.0, reset)})
+        monkeypatch.setattr(accounts, "pacing_today", lambda rows=None, now=None: pace)
+
+        assert self._lead(capsys) == "codex team-2"
+
     @pytest.mark.parametrize(("closed", "flag"), [(False, "  [paced]"), (True, "  [paced, out for today]")], ids=["open", "spent"])
     def test_status_lists_a_paced_codex_account_by_its_board_name(
         self, tmp_path, monkeypatch, capsys, closed, flag
@@ -1965,14 +2022,14 @@ class TestPacedRouting:
             tmp_path,
             monkeypatch,
             resets,
-            conf='ACCOUNTS_ROUTE_ORDER="max-*"\n',
+            conf='ACCOUNTS_ROUTE_ORDER="max-*"\nACCOUNTS_PREFER=codex\n',
             codex={"team-1": self._codex(20.0, 4.0)},
         )
 
         accounts.cmd_status(types.SimpleNamespace())
 
         assert capsys.readouterr().out == (
-            "mode: AUTO   general: team-1   fable: (none free)\n"
+            "mode: AUTO   prefer: codex   general: team-1   fable: (none free)\n"
             "order: max-* → rest, most headroom first within each\n"
             "   team-1       5h   26%  7d    4%  fable     —\n"
             "   team-2       5h    0%  7d   65%  fable     —\n"
