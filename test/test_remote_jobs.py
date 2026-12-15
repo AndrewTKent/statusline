@@ -217,6 +217,22 @@ class TestState:
 
         assert only_job(remote_jobs.build(2000.0))["state"] == expected
 
+    @pytest.mark.parametrize("worktree,cwd,started,expected", [
+        ("/w", "/w", 1001, "running"),
+        ("/w", "/w", 999.5, "running"),
+        ("/alias/../w", "/w", 1001, "running"),
+        ("/w", "/elsewhere", 1001, "gone"),
+        ("/w", None, 1001, "gone"),
+        ("/w", "/w", 999, "gone"),
+    ])
+    def test_orphaned_codex_keeps_only_its_own_lane_running(self, box, worktree, cwd, started, expected):
+        write_job(box, worktree=worktree)
+        write_process(box, 102, 1, "codex", started=started)
+        if cwd is not None:
+            (box.parent / "proc" / "102" / "cwd").symlink_to(cwd)
+
+        assert only_job(remote_jobs.build(2000.0))["state"] == expected
+
     def test_a_router_under_the_lanes_pane_is_its_router_from_any_directory(
         self, box, monkeypatch
     ):
@@ -612,9 +628,9 @@ class TestFailedReads:
 
         assert (row["state"], row["stale_since"], row["reads_failed"]) == ("gone", 0, [])
 
-    def test_a_lane_tmux_lists_no_session_for_is_gone_whatever_else_failed(self, box, monkeypatch):
+    def test_a_lane_without_a_pane_and_an_unreadable_process_list_is_unknown(self, box, monkeypatch):
         write_job(box)
-        published(box)
+        published(box, state="gone")
 
         def unreadable():
             raise remote_jobs.ReadFailed("processes")
@@ -623,7 +639,7 @@ class TestFailedReads:
 
         row = only_job(remote_jobs.build(2000.0))
 
-        assert (row["state"], row["stale_since"]) == ("gone", 0)
+        assert (row["state"], row["stale_since"], row["reads_failed"]) == ("unknown", 2000, ["processes"])
 
     def test_a_report_is_published_while_tmux_cannot_be_read(self, box, monkeypatch):
         directory = write_job(box)
