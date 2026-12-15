@@ -219,6 +219,7 @@ class TestState:
 
     @pytest.mark.parametrize("worktree,cwd,started,expected", [
         ("/w", "/w", 1001, "running"),
+        ("/w", "/w", 999.5, "running"),
         ("/alias/../w", "/w", 1001, "running"),
         ("/w", "/elsewhere", 1001, "gone"),
         ("/w", None, 1001, "gone"),

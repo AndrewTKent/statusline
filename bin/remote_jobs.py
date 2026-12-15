@@ -813,7 +813,8 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
     queued = slug in machine.queue
     sent_at = as_int(job.get("sent_at"))
     orphaned_at = machine.orphaned_codex.get(os.path.realpath(worktree)) if worktree and machine.orphaned_codex else None
-    orphaned_codex = orphaned_at is not None and orphaned_at >= sent_at
+    # /proc/stat truncates boot time to integer seconds before we add the process's start ticks.
+    orphaned_codex = orphaned_at is not None and orphaned_at + 1 > sent_at
     # A lane sent again under the same slug starts over: only this send's session counts.
     started = bool(sent_at) and as_int(previous.get("started")) == sent_at
     # None until a read settles it: a report that could not be read leaves it there.
