@@ -4,6 +4,7 @@
 set -euo pipefail
 unset ACCOUNTS_ROUTED_LABEL ACCOUNTS_ROUTED_EMAIL ACCOUNTS_ROUTED_ORG_UUID ACCOUNTS_POLICY_SCOPE ACCOUNTS_ROUTER_STATE
 unset STATUSLINE_STABLE_HEIGHT STATUSLINE_FORMAT FORMAT CLAUDE_CONFIG_DIR CLAUDE_CODE_OAUTH_TOKEN
+unset TAB_TITLE_TTY_LEADER
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SANDBOX=$(mktemp -d)
@@ -43,11 +44,14 @@ MAX_COLS=120
 CONF
 }
 
-# rows HOME SESSION — how many rows the shared renderer emits for SESSION.
+render() {
+    printf '{"model": {"display_name": "%s"}, "workspace": {"current_dir": "%s"}, "session_id": "%s"}' \
+        "${3:-Claude Test}" "$SANDBOX/proj" "$2" |
+        HOME="$1" PATH="$STUBS:$PATH" STATUSLINE_NOW="$NOW" "$SANDBOX/statusline.sh"
+}
+
 rows() {
-    printf '{"model": {"display_name": "Claude Test"}, "workspace": {"current_dir": "%s"}, "session_id": "%s"}' \
-        "$SANDBOX/proj" "$2" |
-        HOME="$1" PATH="$STUBS:$PATH" "$SANDBOX/statusline.sh" | wc -l | tr -d ' '
+    render "$@" | wc -l | tr -d ' '
 }
 
 new_home "$SANDBOX/tall-baseline" 3
@@ -89,6 +93,49 @@ printf 'MAX_COLS=120\n' > "$home/.claude/statusline.conf"
 printf '{"model": {"display_name": "Claude Test"}, "workspace": {"current_dir": "%s"}, "session_id": "session"}' "$SANDBOX/proj" |
     (cd "$SANDBOX/proj" && HOME="$home" PATH="$STUBS:$PATH" "$SANDBOX/statusline.sh") >/dev/null
 [ -n "$(marks "$home")" ] || fail "the legacy renderer kept no height mark for its session"
+
+cat > "$STUBS/ps" <<'EOF'
+#!/bin/bash
+case "$1 $2" in
+    '-o tty=')
+        if [[ "$TEST_TTY" = pts/* && "$4" != 4242 ]]; then
+            printf '?\n'
+        else
+            printf '%s\n' "$TEST_TTY"
+        fi ;;
+    '-o ppid=') printf '4242\n' ;;
+    '-t '*) printf '3237 Ss\n' ;;
+    *) exec /bin/ps "$@" ;;
+esac
+EOF
+chmod +x "$STUBS/ps"
+
+for home in "$SANDBOX/short-baseline" "$SANDBOX/legacy"; do
+    for tty in ttys123 pts/123; do
+        export TEST_TTY="$tty"
+        pin="$SANDBOX/tmp/tab-title-pin-${tty//\//_}.txt"
+        unpinned=$(render "$home" pin-test && printf '.')
+        printf 'ag\rent\a\302\234\n3237\n' > "$pin"
+        pinned=$(render "$home" pin-test && printf '.')
+        printf 'previous terminal\n1234\n' > "$pin"
+        stale=$(render "$home" pin-test && printf '.')
+        overridden=$(TAB_TITLE_TTY_LEADER=1234 render "$home" pin-test && printf '.')
+        rm -f "$pin"
+        title=$'\033]0;proj\007'
+        pinned_title=$'\033]0;agent — proj\007'
+        expected="${unpinned%%"$title"*}$pinned_title${unpinned#*"$title"}"
+        [[ "$unpinned" == *"$title"* && "$pinned" == "$expected" ]] ||
+            fail "pinned title changed the status block for ${home##*/} on $tty"
+        [[ "$stale" == "$unpinned" ]] || fail "reused TTY kept its previous title for ${home##*/} on $tty"
+        [[ "$overridden" == *$'\033]0;previous terminal — proj\007'* ]] ||
+            fail "TTY owner override was ignored for ${home##*/} on $tty"
+    done
+done
+
+kitty_output=$(KITTY_WINDOW_ID=1 ITERM_SESSION_ID= STATUSLINE_FORMAT=iterm2 \
+    render "$SANDBOX/legacy" kitty-test 'Claude\u0007 Test')
+[[ "$kitty_output" == *$'\033]2;◈ Claude Test · '* ]] ||
+    fail "Kitty window title kept a control character"
 
 [ "$FAILED" -eq 0 ] || exit 1
 printf 'stable height tests passed\n'

@@ -158,13 +158,22 @@ session_topic() {
     [ -z "$sid" ] || [ -z "$cwd" ] && return
     # A /retitle pin (keyed by TTY, written by set-tab-title.sh) outranks the
     # derived topic so both title mechanisms agree.
-    local tpid=$$ ttty
+    local tpid=$$ ttty pin title owner
     for _ in 1 2 3 4; do
         ttty=$(ps -o tty= -p "$tpid" 2>/dev/null | tr -d ' ')
-        if [ -n "$ttty" ] && [ "$ttty" != "??" ]; then
-            if [ -f "/tmp/claude/tab-title-pin-${ttty}.txt" ]; then
-                cat "/tmp/claude/tab-title-pin-${ttty}.txt"
-                return
+        if [ -n "$ttty" ] && [ "$ttty" != "?" ] && [ "$ttty" != "??" ]; then
+            pin="/tmp/claude/tab-title-pin-${ttty//\//_}.txt"
+            if [ -f "$pin" ]; then
+                {
+                    IFS= read -r title || true
+                    IFS= read -r owner || true
+                } < "$pin"
+                # A reused TTY can still have the previous owner's pin.
+                if [ -z "$owner" ] ||
+                    [ "$owner" = "${TAB_TITLE_TTY_LEADER-$(ps -t "$ttty" -o pid=,stat= 2>/dev/null | awk '$2 ~ /s/ {print $1; exit}')}" ]; then
+                    printf '%s\n' "$title"
+                    return
+                fi
             fi
             break
         fi
@@ -191,6 +200,14 @@ session_topic() {
         END { if (last != "") { if (length(last) > 48) last = substr(last, 1, 47) "…"; print last } }
     ')
     [ -n "$topic" ] && printf '%s' "$topic" > "$cache" && printf '%s\n' "$topic"
+}
+
+emit_terminal_title() {
+    local LC_ALL=C selector="$1" title="$2"
+    title=${title//[[:cntrl:]]/}
+    # Strip UTF-8 C1 controls without stripping continuation bytes from other characters.
+    title=${title//$'\302'[$'\200'-$'\237']/}
+    printf '\033]%s;%s\007' "$selector" "$title"
 }
 
 # Name set with `/rename` or `claude --name`. session_name in the status blob
@@ -1839,7 +1856,7 @@ if [ "${SHARED_ACCOUNT_SNAPSHOT:-0}" = "1" ]; then
     fi
     _shared_topic=$(session_topic "$SESSION_ID" "$CWD")
     [ -n "$_shared_topic" ] && _shared_tab_title="${_shared_topic} — ${_shared_tab_title}"
-    printf '\033]0;%s\007' "$_shared_tab_title"
+    emit_terminal_title 0 "$_shared_tab_title"
     exit 0
 fi
 
@@ -4130,12 +4147,6 @@ render_iterm2() {
         printf '\033]1337;SetUserVar=%s=%s\007' "$name" "$encoded"
     }
 
-    # Emit Kitty window title via OSC 2
-    emit_kitty_title() {
-        local title="$1"
-        printf '\033]2;%s\007' "$title"
-    }
-
     # Detect terminal
     if [ -n "$ITERM_SESSION_ID" ]; then
         # Push structured data to iTerm2 status bar components
@@ -4164,7 +4175,7 @@ render_iterm2() {
             $IS_DIRTY && title+="*"
         }
         [ -n "$five_hour_pct" ] && title+=" · rate:${five_hour_pct}%"
-        emit_kitty_title "$title"
+        emit_terminal_title 2 "$title"
     fi
 
     # Always emit sigil format to stdout as fallback for Claude Code's status area
@@ -4180,7 +4191,7 @@ TAB_TITLE="${DIR_NAME}"
 SESSION_TOPIC=$(session_topic "$SESSION_ID" "$CWD")
 SESSION_NAME=$(session_custom_name "$TRANSCRIPT_PATH" "$SESSION_ID")
 [ -n "$SESSION_TOPIC" ] && TAB_TITLE="${SESSION_TOPIC} — ${TAB_TITLE}"
-printf '\033]0;%s\007' "$TAB_TITLE"
+emit_terminal_title 0 "$TAB_TITLE"
 
 render_multiline() {
     case "$FORMAT" in
