@@ -108,6 +108,7 @@ class Machine(NamedTuple):
     routers: dict[str, dict]
     unread_routers: set[str]
     codex: set[str]
+    orphaned_codex: dict[str, float]
     failed: set[str]
 
 
@@ -435,10 +436,25 @@ def last_change(directory: Path, session: Path | None) -> int:
     return int(max((mtime(path) for path in [*written, *journals(session)]), default=0.0))
 
 
-def codex_sessions(panes: dict[str, set[int]], table: dict[int, Process]) -> set[str]:
-    """Codex runs unrouted, so a live codex process under a pane stands in for a router."""
-    codex = [pid for pid, process in table.items() if process.command == "codex"]
-    return {session for pid in codex for session in owners(pid, panes, table)}
+def codex_sessions(panes: dict[str, set[int]], table: dict[int, Process]) -> tuple[set[str], dict[str, float]]:
+    """A Codex process belongs to its pane, or its working directory if it outlived the pane."""
+    sessions: set[str] = set()
+    worktrees: dict[str, float] = {}
+    for pid, process in table.items():
+        if process.command != "codex":
+            continue
+        attached = owners(pid, panes, table)
+        if attached:
+            sessions.update(attached)
+            continue
+        try:
+            cwd = os.readlink(PROC / str(pid) / "cwd")
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue  # A dead process has no cwd. Other users' processes are unreadable.
+        except OSError as error:
+            raise ReadFailed("codex cwd") from error
+        worktrees[cwd] = max(process.started, worktrees.get(cwd, 0.0))
+    return sessions, worktrees
 
 
 def lane_messages(path: Path) -> list[dict]:
@@ -756,7 +772,8 @@ def read_machine() -> Machine:
     table = attempt(failed, "processes", processes, {})
     routers, unread = attempt(failed, "routers", lambda: routers_by_session(panes, table), ({}, set()))
     queue = attempt(failed, "queue", queued_slugs, [])
-    return Machine(queue, panes, table, routers, unread, codex_sessions(panes, table), failed)
+    codex, orphaned_codex = attempt(failed, "codex cwd", lambda: codex_sessions(panes, table), (set(), {}))
+    return Machine(queue, panes, table, routers, unread, codex, orphaned_codex, failed)
 
 
 def carried(previous: dict, now: float, failed: set[str], ruled_out: frozenset[str] = frozenset()) -> dict:
@@ -795,17 +812,24 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
     router = machine.routers.get(slug, {})
     queued = slug in machine.queue
     sent_at = as_int(job.get("sent_at"))
+    orphaned_at = machine.orphaned_codex.get(os.path.realpath(worktree)) if worktree and machine.orphaned_codex else None
+    orphaned_codex = orphaned_at is not None and orphaned_at >= sent_at
     # A lane sent again under the same slug starts over: only this send's session counts.
     started = bool(sent_at) and as_int(previous.get("started")) == sent_at
     # None until a read settles it: a report that could not be read leaves it there.
     state = report
     if report is None and "report" not in failed:
-        if slug not in machine.panes and "tmux" not in machine.failed:
-            state = "gone"
+        if slug not in machine.panes:
+            if orphaned_codex:
+                state = "running"
+            elif not machine.failed.intersection({"tmux", "processes", "codex cwd"}):
+                state = "gone"
+            else:
+                failed |= machine.failed
         else:
             failed |= machine.failed
             if not failed:
-                state = session_state(router, queued, after, slug in machine.codex, quota)
+                state = session_state(router, queued, after, slug in machine.codex or orphaned_codex, quota)
             if state == "running":
                 pane = attempt(failed, "pane", lambda: pane_state(slug), "")
                 state = None if failed else "prompt" if pane == "prompt" else state
@@ -832,7 +856,7 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
         "origin_pane": str(job.get("origin_pane") or ""),
         "origin_lane": str(job.get("origin_lane") or ""),
         "sent_at": sent_at,
-        "started": sent_at if started or slug in machine.panes else 0,
+        "started": sent_at if started or slug in machine.panes or orphaned_codex else 0,
         "updated_at": last_change(directory, session),
         "handoffs": as_int(router.get("handoffs")),
         "handoffs_last_hour": recent_handoffs(router, now),
