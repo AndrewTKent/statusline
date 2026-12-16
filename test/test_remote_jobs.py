@@ -1,4 +1,4 @@
-"""Unit tests for bin/remote_jobs.py — no tmux, no git, no network."""
+"""Unit tests for bin/remote_jobs.py — no tmux, no network, and git only in repositories made in a temp dir."""
 
 import json
 import math
@@ -596,7 +596,7 @@ class TestFailedReads:
 
         assert only_job(remote_jobs.build(2000.0))["stale_since"] == 1500
 
-    @pytest.mark.parametrize("last", ["gone", "done"])
+    @pytest.mark.parametrize("last", ["gone", "done", "paused"])
     def test_a_last_state_a_read_that_answered_rules_out_is_unknown(self, box, monkeypatch, last):
         # tmux lists the lane, so it has not ended; it has no report, so it has not reported.
         write_job(box)
@@ -768,11 +768,12 @@ class TestReport:
         [
             ("status: done\n", "done"),
             ("status: blocked\nwhy\n", "blocked"),
+            ("status: paused (by Andrew, 11:49am PST Dec 16)\n", "paused"),
             ("Status: Stopped\n", "stopped"),
             ("# The lane\n\nstatus: done (5:45pm PST Dec 14): the PR is up\n", "done"),
         ],
     )
-    def test_the_first_status_line_says_the_job_is_done_blocked_or_stopped(self, tmp_path, head, state):
+    def test_the_first_status_line_says_the_job_is_done_blocked_paused_or_stopped(self, tmp_path, head, state):
         report = tmp_path / "report.md"
         report.write_text(head)
 
@@ -798,17 +799,57 @@ class TestReport:
 
 
 class TestUpdatedAt:
-    def test_a_rewritten_launcher_does_not_move_the_clock(self, box):
+    @pytest.mark.parametrize("name", [
+        # handoff.sh's send, adopt and `stop --keep`
+        "brief.md", "codex-brief.md", "lane-settings.json", "job.json", "job.json.flock", "launch.sh",
+        "launch.lib.sh", "lane-inbox.sh", "json-edit.py", "keep",
+        # the box's lane-retire sweep
+        "pr.json", ".pr.json.tmp", "reaped.md", "retired.txt",
+    ])
+    def test_a_file_the_sender_or_a_sweep_rewrote_does_not_move_the_clock(self, box, name):
         directory = write_job(box)
         report = directory / "report.md"
-        report.write_text("branch pushed\n")
+        report.write_text("status: done\n")
         os.utime(report, (1500, 1500))
         os.utime(directory / "job.json", (1000, 1000))
-        launcher = directory / "launch.sh"
-        launcher.write_text("exec bash\n")
-        os.utime(launcher, (1900, 1900))
+        rewritten = directory / name
+        rewritten.write_text("{}\n" if name != "job.json" else rewritten.read_text())
+        os.utime(rewritten, (1900, 1900))
 
         assert only_job(remote_jobs.build(2000.0))["updated_at"] == 1500
+
+
+def git(directory, *args):
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    return subprocess.run(["git", "-C", str(directory), *args], check=True, capture_output=True, text=True, env=env).stdout
+
+
+@pytest.fixture
+def pushed(tmp_path):
+    """A lane's clone with two commits pushed on andrew/demo, and a second clone of the same remote."""
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    lane, other = tmp_path / "lane", tmp_path / "other"
+    git(tmp_path, "clone", "-q", str(remote), str(lane))
+    git(lane, "commit", "-q", "--allow-empty", "-m", "base")
+    git(lane, "push", "-q", "origin", "main")
+    git(lane, "switch", "-q", "-c", "andrew/demo")
+    for name in ("one", "two"):
+        (lane / name).write_text(name)
+        git(lane, "add", name)
+        git(lane, "commit", "-q", "-m", name)
+    git(lane, "push", "-q", "-u", "origin", "andrew/demo")
+    git(tmp_path, "clone", "-q", "-b", "andrew/demo", str(remote), str(other))
+    return lane, other
+
+
+def squash_and_push(clone):
+    """The PR's two commits squashed into one and force-pushed, as a round from another checkout lands."""
+    git(clone, "reset", "-q", "--soft", "origin/main")
+    git(clone, "commit", "-q", "-m", "one and two")
+    git(clone, "push", "-q", "--force", "origin", "andrew/demo")
 
 
 class TestWorktree:
@@ -819,6 +860,31 @@ class TestWorktree:
         monkeypatch.setattr(remote_jobs, "run", lambda argv: answer("3\n") if argv == count else tmux_and_git(argv))
 
         assert only_job(remote_jobs.build(2000.0))["unpushed"] == 3
+
+    def test_commits_the_remote_carried_before_a_squash_are_not_unpushed_but_a_new_one_is(self, pushed):
+        lane, other = pushed
+        squash_and_push(other)
+        git(lane, "fetch", "-q", "origin")
+        (lane / "three").write_text("three")
+        git(lane, "add", "three")
+        git(lane, "commit", "-q", "-m", "three")
+
+        assert remote_jobs.unpushed_commits(str(lane), "andrew/demo") == 1
+
+    def test_a_detached_state_the_branch_left_for_its_pushed_head_is_not_unpushed(self, pushed):
+        lane, other = pushed
+        (lane / "three").write_text("three")
+        git(lane, "add", "three")
+        git(lane, "commit", "-q", "-m", "three")
+        git(lane, "switch", "-q", "--detach")
+        (other / "three").write_text("three")
+        git(other, "add", "three")
+        git(other, "commit", "-q", "-m", "three")
+        squash_and_push(other)
+        git(lane, "fetch", "-q", "origin")
+        git(lane, "branch", "-q", "-f", "andrew/demo", "origin/andrew/demo")
+
+        assert remote_jobs.unpushed_commits(str(lane), "andrew/demo") == 0
 
 
 class TestOrigin:

@@ -1031,7 +1031,7 @@ remote_job_pane_id() {
 # and one with no sender to every session.
 REMOTE_JOB_JQ_DEFS='
 def shown($cutoff): .value.state as $state
-    | (["starting", "running", "held", "queued", "waiting", "prompt", "blocked", "unknown"] | any(. == $state))
+    | (["starting", "running", "held", "queued", "waiting", "prompt", "blocked", "paused", "unknown"] | any(. == $state))
       or ((.value.updated_at // 0) >= $cutoff);
 def pr_key: [(.value.pr.url // "") | strings
     | capture("^https://github\\.com/(?<o>[^/]+)/(?<r>[^/]+)/pull/(?<n>[0-9]+)")
@@ -1157,6 +1157,7 @@ remote_job_lines() {
                 case "$two" in
                     running) job_color="$green" ;;
                     blocked|prompt) job_color="$red" ;;
+                    paused)  job_color="$blue" ;;
                     *)       job_color="$dim" ;;
                 esac
                 # A state the box could not read lately is its last known one, not a live reading.
