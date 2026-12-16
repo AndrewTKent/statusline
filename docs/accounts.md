@@ -426,9 +426,11 @@ files.
   session and the router supervising it (or, on a Codex pass, its `codex`
   process) are alive, `held` while that router is
   waiting for a window to reset (with the time it resumes), `done`, `blocked` or
-  `stopped` once it writes a `report.md` (`status: blocked` on the first line
-  means blocked, and `status: stopped`, which `handoff.sh stop` writes, means
-  stopped), and `gone` otherwise. A wedged session cannot claim to be healthy.
+  `stopped` once its `report.md` says so: the first `status:` line in the
+  first 10 lines decides, and only `done`, `blocked` or `stopped` there is a
+  report (`status: stopped` is what `handoff.sh stop` writes). A report whose
+  status line says `working`, or that has none, has not reported, and the job
+  reads by its session as before. It is `gone` otherwise. A wedged session cannot claim to be healthy.
 - **A session outliving its router reads as `gone`, not `running`.** The router
   writes `/tmp/claude/account-router-<pid>.json` from launch, and that file
   outlives the process. The file is live only while the pid in its name runs a
