@@ -4755,6 +4755,19 @@ class RemoteCodexBoardTest(unittest.TestCase):
         lines = codex_statusline.remote_job_lines(board, "", "", True, 120, codex_statusline.Palette(False), now=5000)
         self.assertEqual([line.strip().startswith("· ▸ lane unknown") for line in lines], [True])
 
+    def test_a_lane_waiting_on_someone_stays_on_screen_however_old(self) -> None:
+        for state in ("blocked", "paused"):
+            with self.subTest(state=state):
+                board = {"fresh": True, "jobs": {"lane": {"state": state, "updated_at": 1}}}
+                lines = codex_statusline.remote_job_lines(board, "", "", True, 120, codex_statusline.Palette(False), now=5000)
+                self.assertEqual([line.strip().startswith(f"· ▸ lane {state}") for line in lines], [True])
+
+    def test_a_paused_lane_is_blue_not_blocked_red(self) -> None:
+        colored = codex_statusline.Palette(True)
+        board = {"fresh": True, "jobs": {"lane": {"state": "paused", "updated_at": 4900}}}
+        text = "\n".join(codex_statusline.remote_job_lines(board, "", "", True, 120, colored, now=5000))
+        self.assertIn(colored.blue + "paused", text)
+
     def test_a_job_row_shows_its_pr_and_verdict(self) -> None:
         board = {"fresh": True, "jobs": {"lane": {"state": "running", "pr": {"number": 7, "verdict": "🌧️"}}}}
         text = "\n".join(codex_statusline.remote_job_lines(

@@ -425,10 +425,11 @@ files.
 - **State is observed, not reported.** A job is `running` while both its tmux
   session and the router supervising it (or, on a Codex pass, its `codex`
   process) are alive, `held` while that router is
-  waiting for a window to reset (with the time it resumes), `done`, `blocked` or
-  `stopped` once its `report.md` says so: the first `status:` line in the
-  first 10 lines decides, and only `done`, `blocked` or `stopped` there is a
-  report (`status: stopped` is what `handoff.sh stop` writes). A report whose
+  waiting for a window to reset (with the time it resumes), `done`, `blocked`,
+  `paused` or `stopped` once its `report.md` says so: the first `status:` line in the
+  first 10 lines decides, and only `done`, `blocked`, `paused` or `stopped` there is a
+  report (`status: paused` is a lane its owner told to wait, drawn blue rather than
+  blocked's red; `status: stopped` is what `handoff.sh stop` writes). A report whose
   status line says `working`, or that has none, has not reported, and the job
   reads by its session as before. It is `gone` otherwise. A wedged session cannot claim to be healthy.
 - **A session outliving its router reads as `gone`, not `running`.** The router
@@ -457,8 +458,8 @@ files.
   lane's newest PR and the review bot's verdict emoji when the bot gave it on the
   PR's current head commit, read from GitHub on every publish. A verdict on an
   older head reads `verdict stale` instead, and `conflicts` (the PR conflicts with
-  its base) and `N unpushed` (commits in the lane's worktree no remote holds) say
-  what else keeps the PR from being ready.
+  its base) and `N unpushed` (commits in the lane's worktree no remote holds, or
+  held before a squash or rebase replaced them) say what else keeps the PR from being ready.
 - **Moves between accounts show only when a lane is bouncing.** A running lane's
   row says `N handoffs in 1h` when its router moved it more than twice in the
   last hour; one or two moves an hour is the router riding account walls.
@@ -481,7 +482,7 @@ files.
 - **Recently finished jobs stay visible for half an hour**, showing their state
   and age, then drop off. A `held` job stays on screen however long the hold
   lasts — it has not finished — and reads `held · resumes 10:20pm PDT` in the
-  reader's own time zone. A `blocked` job stays too: it is waiting on someone. `REMOTE_JOB_NAME_MAX` (default 20) caps the name so a
+  reader's own time zone. A `blocked` or `paused` job stays too: it is waiting on someone. `REMOTE_JOB_NAME_MAX` (default 20) caps the name so a
   long branch cannot widen the table.
 
 ## Lanes

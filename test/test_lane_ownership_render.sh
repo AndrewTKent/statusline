@@ -169,16 +169,19 @@ cat > "$TEST_HOME/.accounts/remote/photon/jobs.json" <<JSON
   $(job sent-by-agent running an-earlier-pane agent),
   $(job sent-by-infra running "" infra),
   $(job blocked-lane blocked "" ""),
+  $(job paused-lane paused "" ""),
   $(job gate-watch running "" "")
 }}
 JSON
-jq -e '.jobs | length == 6' "$TEST_HOME/.accounts/remote/photon/jobs.json" >/dev/null || fail 'the jobs fixture does not parse'
+jq -e '.jobs | length == 7' "$TEST_HOME/.accounts/remote/photon/jobs.json" >/dev/null || fail 'the jobs fixture does not parse'
 agent=$(render)
 [[ "$agent" == *"slug-to-agent"* ]] || fail "a photon lane the list gives this lane by slug did not show" "$agent"
 [[ "$agent" != *"pr-to-infra"* ]] || fail "a photon lane whose PR the list gives another lane still showed in the session that sent it" "$agent"
 [[ "$agent" == *"sent-by-agent"* ]] || fail "a photon lane an earlier session of this lane sent did not show" "$agent"
 [[ "$agent" != *"sent-by-infra"* ]] || fail "a photon lane only another lane sent showed here" "$agent"
 [[ "$agent" =~ blocked-lane\ +blocked ]] || fail "a blocked photon lane aged off the status line" "$agent"
+paused_row=$(render_raw | grep 'paused-lane')
+[[ "$paused_row" == *$'\033[38;2;0;153;255mpaused'* ]] || fail "a paused photon lane is not on screen in its own blue" "$paused_row"
 [[ "$agent" != *"gate-watch"* ]] || fail "a photon lane with no sender that the list gives another lane showed here" "$agent"
 
 # One lane written wrong takes nothing from the others, and list text is printed as text.

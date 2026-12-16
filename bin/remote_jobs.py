@@ -48,8 +48,8 @@ PR_FIELDS = (
 )
 # A lane has reported once one of these is the word of the first `status:` line in report.md's first
 # REPORT_STATUS_LINES lines. Any other word, such as the `status: working` a lane writes while it works, or no
-# status line at all, is a lane that has not reported.
-REPORT_STATES = ("done", "blocked", "stopped")
+# status line at all, is a lane that has not reported. `paused` is a lane its owner told to wait.
+REPORT_STATES = ("done", "blocked", "paused", "stopped")
 REPORT_STATUS_LINES = 10
 STATUS_WORD = re.compile(r"status:\s*([a-z]*)")
 # The sender writes job.json, then starts the lane's tmux session in a second ssh call that may take 20s
@@ -63,7 +63,13 @@ MESSAGES_KEPT = 20
 MESSAGE_TEXT_MAX = 1000
 MESSAGE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-SENT_FILES = {"brief.md", "launch.sh"}
+# What lands in a lane's dir that the lane did not write: handoff.sh's send, adopt and `stop --keep`, and the box's
+# lane-retire sweep. A write to one of them is not the lane doing anything.
+NOT_THE_LANES = {
+    "brief.md", "codex-brief.md", "lane-settings.json", "job.json", "job.json.flock", "launch.sh",
+    "launch.lib.sh", "lane-inbox.sh", "json-edit.py", "keep",
+    PR_FILE, f".{PR_FILE}.tmp", "reaped.md", "retired.txt",
+}
 QUOTA_WAIT_FILE = "quota-wait.json"
 # Seconds past its next poll a launcher's quota-wait.json still counts; agent-workflows' handoff.sh uses the same.
 QUOTA_WAIT_SLACK_S = 120
@@ -291,15 +297,38 @@ def git_head(worktree: str) -> str:
     return git_output(worktree, "rev-parse", "--short", "HEAD") if worktree else ""
 
 
-def unpushed_commits(worktree: str) -> int:
-    """Commits the worktree's HEAD holds that no remote-tracking ref does."""
+def unpushed_commits(worktree: str, branch: str) -> int:
+    """Commits the worktree's HEAD holds that no remote-tracking ref holds or held. A rebase or squash pushed from
+    another checkout leaves this one on commits the branch's remote once carried, or that the branch has since
+    left for its pushed head; neither is work still to push."""
     if not worktree:
         return 0
-    return as_int(git_output(worktree, "rev-list", "--count", "HEAD", "--not", "--remotes"))
+    unpushed = ["rev-list", "--count", "HEAD", "--not", "--remotes"]
+    count = as_int(git_output(worktree, *unpushed))
+    if not count:
+        return 0
+    left: set[str] = set()
+    for name in {branch, git_output(worktree, "rev-parse", "--abbrev-ref", "HEAD")} - {"", "HEAD"}:
+        left |= left_behind(worktree, name)
+    return as_int(git_output(worktree, *unpushed, *sorted(left))) if left else count
+
+
+def left_behind(worktree: str, branch: str) -> set[str]:
+    """Every commit the branch's remote-tracking ref has pointed at, and every one the branch itself has, once it
+    matches its remote again."""
+    local, remote = f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"
+    tips = {}
+    for line in git_output(worktree, "for-each-ref", "--format=%(refname) %(objectname)", local, remote).splitlines():
+        ref, _, sha = line.partition(" ")
+        tips[ref] = sha
+    refs = [remote] if remote in tips else []
+    if refs and tips.get(local) == tips[remote]:
+        refs.append(local)
+    return {sha for ref in refs for sha in git_output(worktree, "reflog", "show", "--format=%H", ref).split()}
 
 
 def report_status(path: Path) -> str | None:
-    """done, blocked or stopped once the lane has reported; None while it has not."""
+    """done, blocked, paused or stopped once the lane has reported; None while it has not."""
     text = read_text(path)
     if text is None:
         return None
@@ -438,8 +467,8 @@ def workflows_for(session: Path | None, alive: bool) -> list[dict]:
 
 
 def last_change(directory: Path, session: Path | None) -> int:
-    """What the job wrote, not what it was sent: a sweep over every launcher is not activity."""
-    written = [path for path in children(directory) if path.name not in SENT_FILES]
+    """What the job wrote, not what it was sent or a sweep rewrote: neither is activity."""
+    written = [path for path in children(directory) if path.name not in NOT_THE_LANES]
     return int(max((mtime(path) for path in [*written, *journals(session)]), default=0.0))
 
 
@@ -860,7 +889,8 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
         "quota": quota,
         "branch": str(job.get("branch") or ""),
         "head": attempt(failed, "git", lambda: git_head(worktree), previous.get("head", "")),
-        "unpushed": attempt(failed, "git", lambda: unpushed_commits(worktree), previous.get("unpushed", 0)),
+        "unpushed": attempt(failed, "git", lambda: unpushed_commits(worktree, str(job.get("branch") or "")),
+                            previous.get("unpushed", 0)),
         "account": str(router.get("label") or ""),
         "origin_session": str(job.get("origin_session") or ""),
         "origin_pane": str(job.get("origin_pane") or ""),
@@ -879,7 +909,7 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
     if state is None:
         # A read that answered still holds: a session tmux listed has not ended, and a lane with no
         # report has not reported.
-        ruled_out = set() if "report" in failed else {"done", "blocked", "stopped"}
+        ruled_out = set() if "report" in failed else set(REPORT_STATES)
         if "tmux" not in machine.failed:
             ruled_out.add("gone")
         stale = carried(previous, now, failed, frozenset(ruled_out))
