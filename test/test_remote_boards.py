@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
 import remote_boards  # noqa: E402
+import remote_jobs  # noqa: E402
 
 SNAPSHOT = {
     "version": 1,
@@ -69,6 +70,14 @@ def test_a_token_shaped_field_never_reaches_disk():
     scrubbed = remote_boards.scrub({"used_pct": 12, "accessToken": "not-a-credential", "nested": {"refresh_token": "x"}})
 
     assert scrubbed == {"used_pct": 12, "nested": {}}
+
+
+def test_the_longest_lane_message_a_board_publishes_arrives_whole(tmp_path):
+    outbox = tmp_path / "outbox.jsonl"
+    outbox.write_text(json.dumps({"id": "m1", "ts": 1, "text": "x" * (remote_jobs.MESSAGE_TEXT_MAX + 1)}) + "\n")
+    published = remote_jobs.lane_messages(outbox)
+
+    assert remote_boards.scrub(published) == published
 
 
 def test_a_file_the_board_does_not_have_leaves_its_local_copy_alone():

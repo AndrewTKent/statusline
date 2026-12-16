@@ -46,7 +46,12 @@ PR_FIELDS = (
     f" reviews(last: 20) {{ nodes {{ {POST_FIELDS} submittedAt commit {{ oid }} }} }}"
     f" comments(last: 20) {{ nodes {{ {POST_FIELDS} createdAt }} }}"
 )
-REPORT_STATES = {"status: blocked": "blocked", "status: stopped": "stopped"}
+# A lane has reported once one of these is the word of the first `status:` line in report.md's first
+# REPORT_STATUS_LINES lines. Any other word, such as the `status: working` a lane writes while it works, or no
+# status line at all, is a lane that has not reported.
+REPORT_STATES = ("done", "blocked", "stopped")
+REPORT_STATUS_LINES = 10
+STATUS_WORD = re.compile(r"status:\s*([a-z]*)")
 # The sender writes job.json, then starts the lane's tmux session in a second ssh call that may take 20s
 # to connect, and the launcher in it runs nothing a publish can see for a moment more. Until this long
 # after sent_at, a lane no publish has listed a session for is starting, not gone.
@@ -294,13 +299,15 @@ def unpushed_commits(worktree: str) -> int:
 
 
 def report_status(path: Path) -> str | None:
-    """None when the job wrote no report; otherwise done unless its first line says blocked or stopped."""
+    """done, blocked or stopped once the lane has reported; None while it has not."""
     text = read_text(path)
     if text is None:
         return None
-    lines = text.splitlines()
-    first = lines[0].strip().lower() if lines else ""
-    return REPORT_STATES.get(first, "done")
+    for line in text.splitlines()[:REPORT_STATUS_LINES]:
+        status = STATUS_WORD.match(line.strip().lower())
+        if status:
+            return status.group(1) if status.group(1) in REPORT_STATES else None
+    return None
 
 
 def live_router_pid(path: Path, table: dict[int, Process]) -> int:
@@ -477,6 +484,8 @@ def lane_messages(path: Path) -> list[dict]:
         if not MESSAGE_ID.fullmatch(message_id):
             continue
         text = CONTROL_CHARS.sub(" ", str(entry.get("text") or ""))
+        if not text.strip():
+            continue
         messages.append(
             {"id": message_id, "ts": as_int(entry.get("ts")), "text": text[:MESSAGE_TEXT_MAX]}
         )

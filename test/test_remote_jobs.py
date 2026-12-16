@@ -763,18 +763,35 @@ class TestBudget:
 
 
 class TestReport:
-    @pytest.mark.parametrize("first,state", [("status: blocked", "blocked"), ("Status: Stopped", "stopped")])
-    def test_the_first_line_can_say_the_job_is_blocked_or_was_stopped(self, tmp_path, first, state):
+    @pytest.mark.parametrize(
+        "head,state",
+        [
+            ("status: done\n", "done"),
+            ("status: blocked\nwhy\n", "blocked"),
+            ("Status: Stopped\n", "stopped"),
+            ("# The lane\n\nstatus: done (5:45pm PST Dec 14): the PR is up\n", "done"),
+        ],
+    )
+    def test_the_first_status_line_says_the_job_is_done_blocked_or_stopped(self, tmp_path, head, state):
         report = tmp_path / "report.md"
-        report.write_text(f"{first}\nwhy\n")
+        report.write_text(head)
 
         assert remote_jobs.report_status(report) == state
 
-    def test_a_report_that_states_no_status_is_done(self, tmp_path):
+    @pytest.mark.parametrize(
+        "head",
+        [
+            "status: working\nbranch: a-branch\n",
+            "status: running\nstatus: done\n",
+            "branch pushed\n",
+            "\n" * remote_jobs.REPORT_STATUS_LINES + "status: done\n",
+        ],
+    )
+    def test_a_report_that_states_no_finished_status_has_not_reported(self, tmp_path, head):
         report = tmp_path / "report.md"
-        report.write_text("branch pushed\n")
+        report.write_text(head)
 
-        assert remote_jobs.report_status(report) == "done"
+        assert remote_jobs.report_status(report) is None
 
     def test_a_job_that_wrote_nothing_has_no_report(self, tmp_path):
         assert remote_jobs.report_status(tmp_path / "report.md") is None
@@ -915,6 +932,11 @@ class TestMessages:
     def test_control_characters_in_the_text_become_spaces(self, box):
         self.write_outbox(box, self.entry("m1", "red\x1b[31m alert\x07\x9b31m"))
         assert self.messages()[0]["text"] == "red [31m alert  31m"
+
+    @pytest.mark.parametrize("text", ["", " \n\t ", "\x07"])
+    def test_a_message_with_no_text_is_never_published(self, box, text):
+        self.write_outbox(box, self.entry("m1", text), self.entry("m2"))
+        assert [m["id"] for m in self.messages()] == ["m2"]
 
     def test_the_text_is_capped(self, box):
         self.write_outbox(box, self.entry("m1", "x" * 5000))
