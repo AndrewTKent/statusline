@@ -67,7 +67,6 @@ HANDOFF_REASONS = {
     "session": "session limit",
     "fable": "fable limit",
     "removed": "account removed from this machine",
-    "paced": "today's budget for the paced accounts is spent",
 }
 HOLD_NOTICE = (
     "The account router held this session from {start} to {end} because no"
@@ -189,6 +188,9 @@ CLAUDE_EXIT_SEQUENCE = (
 # stop waits for the transcript to sit this long untouched, and stops anyway at the cap.
 TRANSCRIPT_QUIET_S = 2.0
 TRANSCRIPT_QUIET_CAP_S = 15.0
+# The prompt cache these sessions write lives an hour; a session idle that long resumes by rebuilding
+# its context wherever it runs, so moving it then costs nothing extra.
+CACHE_COLD_S = 3600.0
 
 
 def _usable_claude(path: Path) -> bool:
@@ -570,6 +572,21 @@ def workflow_launches(transcript: Path) -> list[dict]:
                 }
             )
     return runs
+
+
+def cache_cold(session_id: str | None, now: float) -> bool:
+    """Whether the session and its subagents have written nothing for CACHE_COLD_S."""
+    transcript = session_transcript_path(session_id)
+    if transcript is None:
+        return False
+    try:
+        if now - transcript.stat().st_mtime < CACHE_COLD_S:
+            return False
+        # A subagent writes only under the session's directory while the transcript waits on it.
+        session_dir = transcript.parent / str(session_id)
+        return all(now - path.stat().st_mtime >= CACHE_COLD_S for path in session_dir.rglob("*"))
+    except OSError:
+        return False
 
 
 def in_flight_workflows(session_id: str | None) -> list[dict]:
@@ -1379,25 +1396,6 @@ def run_supervised(binary: str, args: list[str]) -> int:
                         limit_rejected,
                         router_pid,
                     )
-                paced_route = None
-                if (
-                    session_id
-                    and not hard_limit_reached
-                    and not limit_rejected
-                    and not directory_removed
-                    and mode.get("mode") != "set"
-                    and accounts.profile_paced_out(selected["label"])
-                ):
-                    paced_route = session_limit_route(
-                        selected,
-                        limit_family,
-                        "paced",
-                        router_pid,
-                    )
-                    if paced_route is None and not in_flight_workflows(session_id):
-                        # With nowhere to go, the account is as good as walled until local midnight.
-                        hard_limit_kind = "paced"
-                        hard_limit_reached = True
                 now = time.monotonic()
                 if now - last_heartbeat >= LEASE_HEARTBEAT_S:
                     accounts.upsert_session_lease(
@@ -1454,14 +1452,6 @@ def run_supervised(binary: str, args: list[str]) -> int:
                     if directory_removed:
                         print(removed_directory_notice(session_id), file=sys.stderr)
                         return 1
-                    if hard_limit_kind == "paced":
-                        print(
-                            "accounts: the paced accounts have spent today's budget and no other"
-                            " account can take this session. The session is saved — resume it after"
-                            " local midnight, when they take work again.",
-                            file=sys.stderr,
-                        )
-                        return 1
                     # The stop is a cost guard, not a routing failure: continuing
                     # past a plan wall bills overage, which is the user's call.
                     print(
@@ -1476,6 +1466,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
                 # A mode change counts as applied only once its move is made or
                 # declined, so a move waiting on a Workflow is still planned next tick.
                 move_generation = applied_mode_generation
+                quiet_move = False
                 if hard_limit_reached:
                     next_profile, next_override = limit_route
                     next_model = next_override or current_model
@@ -1483,9 +1474,6 @@ def run_supervised(binary: str, args: list[str]) -> int:
                     if limit_route is None:
                         continue
                     next_profile, next_override = limit_route
-                    next_model = next_override or current_model
-                elif paced_route is not None:
-                    next_profile, next_override = paced_route
                     next_model = next_override or current_model
                 else:
                     mode, mode_generation = accounts.load_mode_snapshot()
@@ -1603,22 +1591,15 @@ def run_supervised(binary: str, args: list[str]) -> int:
                         ):
                             continue
                     elif current_family == "fable":
-                        target = accounts.handoff_target(
-                            selected["label"],
+                        # The target is chosen under the lease lock, so a crowd
+                        # leaving one wall together spreads instead of following itself.
+                        next_profile = accounts.select_profile(
+                            avoid_labels={selected["label"]},
                             require_fable=True,
+                            lease_pid=plan_lease_pid,
+                            depart_from=selected["label"],
                         )
-                        if target:
-                            next_profile = accounts.select_profile(
-                                avoid_labels={selected["label"]},
-                                require_fable=True,
-                                lease_pid=plan_lease_pid,
-                                force_label=target,
-                            )
-                            if (
-                                next_profile is None
-                                or next_profile["label"] != target
-                            ):
-                                continue
+                        if next_profile is not None:
                             next_model = "fable"
                             next_override = None
                         elif (
@@ -1665,21 +1646,36 @@ def run_supervised(binary: str, args: list[str]) -> int:
                         # Fable has its own departure trigger above; general work
                         # had none, so an auto session rode its account to a hard
                         # 429 with idle accounts on the board.
-                        target = accounts.handoff_target(
-                            selected["label"],
-                            require_fable=False,
-                            margin_pct=accounts.HANDOFF_MARGIN_PCT,
-                        )
-                        if not target:
-                            continue
                         next_profile = accounts.select_profile(
                             avoid_labels={selected["label"]},
                             require_fable=False,
                             lease_pid=plan_lease_pid,
-                            force_label=target,
+                            depart_from=selected["label"],
+                            margin_pct=accounts.HANDOFF_MARGIN_PCT,
                         )
-                        if next_profile is None or next_profile["label"] != target:
+                        if next_profile is None:
                             continue
+                        next_model = model_override or current_model
+                        next_override = model_override
+                    elif (
+                        mode.get("mode") == "auto"
+                        and cache_cold(session_id, time.time())
+                        and accounts.rehome_wanted(selected["label"])
+                        and not background_shells(child.pid)
+                        and not in_flight_workflows(session_id)
+                    ):
+                        # A session idle past its cache rebuilds its context on resume wherever it
+                        # runs, so it moves to where the work should go, quietly: a notice would be
+                        # a prompt, and a prompt is the rebuild the move otherwise never pays.
+                        next_profile = accounts.select_profile(
+                            avoid_labels={selected["label"]},
+                            require_fable=False,
+                            lease_pid=plan_lease_pid,
+                            depart_from=selected["label"],
+                        )
+                        if next_profile is None:
+                            continue
+                        quiet_move = True
                         next_model = model_override or current_model
                         next_override = model_override
                     else:
@@ -1708,8 +1704,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
                 if moved_by is None and in_flight:
                     # A planned move can wait for the work the stop would kill.
                     pending_since = pending_since or time.time()
-                    # No wall stands behind a paced move, so it waits out the Workflow whatever its length.
-                    if paced_route is not None or time.time() - pending_since < handoff_grace_s():
+                    if time.time() - pending_since < handoff_grace_s():
                         waiting_mode_generation = move_generation
                         write_router_state(
                             state_path,
@@ -1740,9 +1735,9 @@ def run_supervised(binary: str, args: list[str]) -> int:
                         handoff_notice(
                             selected["label"],
                             next_profile["label"],
-                            "paced" if paced_route is not None else moved_by,
+                            moved_by,
                         )
-                        if accounts.handoff_notice_enabled()
+                        if accounts.handoff_notice_enabled() and not quiet_move
                         else None,
                         brief_prompt,
                         in_flight,

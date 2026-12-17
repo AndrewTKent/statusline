@@ -718,13 +718,7 @@ def claude_frees(now: float) -> list[float]:
     snapshot = read_json(home() / CLAUDE_SNAPSHOT, {})
     rows = snapshot.get("accounts") if isinstance(snapshot, dict) else None
     pacing = snapshot.get("pacing") if isinstance(snapshot, dict) else None
-    # Paced accounts whose day's budget is spent take work again at the next local midnight.
-    paced_until = (
-        as_epoch(pacing.get("until"))
-        if isinstance(pacing, dict) and pacing.get("closed") is True
-        else None
-    )
-    paced = pacing.get("patterns") if paced_until else None
+    paced_until = as_epoch(pacing.get("until")) if isinstance(pacing, dict) else None
     frees = []
     for label, account in rows.items() if isinstance(rows, dict) else []:
         if not isinstance(account, dict) or account.get("expired") or account.get("canceled"):
@@ -740,11 +734,27 @@ def claude_frees(now: float) -> list[float]:
             five_hour_used = 0.0
         windows = [(five_hour_used, five_hour.get("resets_at")), (seven_day.get("used_pct"), seven_day.get("resets_at"))]
         free = frees_at(windows, accounts.HARD_WALL_PCT, now)
-        if isinstance(paced, list) and any(fnmatch.fnmatchcase(label, str(p)) for p in paced):
+        if paced_until and paced_out_today(pacing, label):
             free = paced_until if free is None else max(free, paced_until)
         if free is not None:
             frees.append(free)
     return frees
+
+
+def paced_out_today(pacing: dict, label: str) -> bool:
+    """Whether the paced account LABEL has used its share of today, so it takes work again only at the
+    next local midnight. A draining account, the fallback and a pace with a problem hold nothing; a
+    snapshot from before per-account shares holds every account it names while its pool is closed."""
+    if pacing.get("problem") or pacing.get("fallback") or label in (pacing.get("draining") or []):
+        return False
+    shares = pacing.get("shares")
+    if not isinstance(shares, dict):
+        return pacing.get("closed") is True and any(fnmatch.fnmatchcase(label, str(p)) for p in pacing.get("patterns") or [])
+    standing = shares.get(label)
+    if not isinstance(standing, dict):
+        return False
+    burned, share = standing.get("burned"), standing.get("share")
+    return isinstance(burned, (int, float)) and isinstance(share, (int, float)) and burned >= share
 
 
 def codex_frees(now: float) -> list[float]:

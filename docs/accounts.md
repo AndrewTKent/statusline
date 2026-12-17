@@ -148,8 +148,8 @@ Minted long-lived tokens remain outside `~/.claude`
 `ACCOUNTS_ROUTE_ORDER` in `~/.claude/statusline.conf` names the accounts the
 router spends first, as label patterns, the group routed first leading. It is
 read on this machine only, at every launch and handoff. Unset, every account is
-in one group and the router sends work to the account with the most headroom, as
-it always has.
+in one group and the router sends work to the account with the most room per
+live session.
 
 Andrew, 2026-11-16 3:28pm PST: "max accounts should be burned down first",
 "before team accounts". A machine with both kinds sets:
@@ -168,102 +168,151 @@ ACCOUNTS_ROUTE_ORDER="acme-max*"
   either ceiling goes in the last group, so a nearly spent account is never
   chosen for its group alone.
 - **A new session** goes to the first group with an account that can take the
-  work. Within a group, most headroom first.
+  work. Within a group, the most room per live session first: an account's
+  room is the tighter of its five-hour room (to 80%) and its weekly room (to its
+  own weekly ceiling), divided by the sessions on it from the router's leases
+  plus the one being placed. Sessions placed between two polls, which move no
+  figure, so spread across the accounts with room instead of piling onto the
+  one that looked best at the last poll.
 - **A handoff** off an account at its 90% departure wall goes to the first group
-  whose best account can take the work and buys the 15-point handoff margin. A
-  group whose best account can't falls through to the next.
+  whose best account can take the work and buys the 15-point handoff margin, by
+  that room, so a figure that moved a point never moves a session. A group
+  whose best account can't falls through to the next. The pick is made under
+  the lease lock, counting each session that moved before it, so a crowd that
+  reaches a wall together spreads over every account with room instead of
+  moving as one.
 - **No account under those ceilings:** the last resort takes the most runway
   under the 97% hard wall, as it does without the order.
 - **Fable.** A Fable session goes to the first group with Fable headroom, lowest
   Fable use first within it, and Fable mode's preference ranks the same way.
 - **A running session is never moved because an earlier group has room.** It
-  moves only at its departure wall, its Fable wall or a pin, as before. Once the
-  first group is spent and work spills to the next, sessions there stay until
-  their own wall; new sessions go back to the first group as soon as one of its
-  accounts can take work again, such as after its weekly reset.
+  moves only at its departure wall, its Fable wall or a pin, or once its prompt
+  cache has gone cold under pacing (below). Once the first group is spent and
+  work spills to the next, sessions there stay until their own wall; new
+  sessions go back to the first group as soon as one of its accounts can take
+  work again, such as after its weekly reset.
 - **A pin outranks the order** (`accounts set`, `accounts pane set`,
   `ACCOUNTS_PIN`).
 - `accounts status` prints the order in force, for example
-  `order: acme-max* → rest, most headroom first within each`, and lists the
+  `order: acme-max* → rest, most room per live session first within each`, and lists the
   accounts in that order. The status line's `✓ best next` marker follows it
   too.
 
 ## Spending accounts evenly over their week
 
 `ACCOUNTS_PACED` in `~/.claude/statusline.conf` names accounts this machine
-spends a day's share of at a time, as label patterns, so their weekly allowance
-is used evenly and used up by each reset instead of burned early or left to
+spends a day's share of at a time, as label patterns, so each one's weekly
+allowance is used up close to its own reset instead of burned early or left to
 expire. The patterns name Claude accounts and, by the same labels, the
 machine's Codex accounts (`codex-accounts status`). Unset, nothing is paced and
 routing is unchanged.
 
-Andrew, 2026-11-18 2:47pm PST: "we should burn through each of those accounts
-enough such that we use an squivalent each day", "after we burn an amount - out
-of the total token usage for all those accounts - be it on one or two etc of
-those three acounts", "we switch to max", "or dont allow them to be used"; and
-2:52pm PST: "the weekly amount could be all drained from one account that day".
-2026-11-23 1:02pm PST: "make sure that it is drawing from the two claude team
-and the codex team"; 1:14pm PST: "we need codex in there too", "it needs to be
-used".
+Andrew, 2026-11-23 1:02pm PST: "make sure that it is drawing from the two
+claude team and the codex team"; 1:14pm PST: "we need codex in there too", "it
+needs to be used".
 
 ```bash
 ACCOUNTS_PACED="acme-team-*"
 ```
 
-- **One budget a day for the paced accounts together.** The unit is points of
+Andrew, 2026-12-17 12:56pm PST: "idk id just like to make sure that the team
+accounts drain to 0 around the time that the week is up - and pace it per
+weekday in a thoughtful way - and use up whatever max is availbe when teams are
+drained for the day", then "like i dont want team accounts to have anyutjhing
+left before the weekly reset".
+
+- **Each paced account gets its own share of each day.** The unit is points of
   weekly allowance: one point is 1% of an account's week, read from its
   `seven_day` usage, or for a Codex account from the usage window that spans a
-  week (10080 minutes, `primary` or `secondary` depending on the plan), so the
-  pool assumes the paced accounts have plans of the same size. A Codex account
-  counts apart from a Claude account of the same label. Each account brings
-  what it has left, spread evenly over the time to its weekly reset, today's
-  part of it: `(100 − used) × length of today ÷ time to reset`, at most all it
-  has left, which is what an account that resets during the day brings. The
-  pool is the sum.
+  week (10080 minutes, `primary` or `secondary` depending on the plan). A Codex
+  account counts apart from a Claude account of the same label. An account's
+  share of today is what it has left, spread over the hours from now to its
+  finish by how much work the machine does in each hour, today's part of it:
+  `(100 − used) × work(today's hours) ÷ work(hours to finish)`. Its finish is
+  its weekly reset less `ACCOUNTS_PACED_LEAD_HOURS` (default 18), so it runs out
+  a little before the reset rather than after: a point left at the reset is
+  lost, an hour spent walled before it only sends work to another account. The
+  day's budget printed by `accounts status` is the sum of the shares. Each
+  midnight the shares are worked out again from what is left, so a day that
+  ran under raises the days after it and a day that ran over lowers them.
+- **The work in an hour** is weighed against a weekday daytime hour's 1:
+  `ACCOUNTS_PACED_WEEKEND` for a Saturday or Sunday hour (default 0.05),
+  `ACCOUNTS_PACED_NIGHT` for an hour in `ACCOUNTS_PACED_NIGHT_HOURS` (default
+  0.15 for `2-10`, 2am to 10am local), and both for a weekend night. The
+  defaults are this machine's own: over the 16 working days from 2026-11-30 to
+  2026-12-16 a weekend day did 3% of a weekday's work and a night hour 15% of a
+  daytime one. So a Friday's share is large, a Saturday's small, and a day
+  first read at 3pm gets what its remaining hours are worth.
 - **A Codex week not yet started** reports a reset a full week out on every
-  poll. Its share is taken from the day's first reading, `100 × time left today
-  ÷ 7 days`, about 14.3 points for a whole day, and later polls that push the
-  reset out do not change it.
-- **The budget is the pool's, not each account's.** There is no daily cap per
-  account: one account may burn the whole pool, all the way to its weekly
-  ceiling, and the router then moves to the next paced account.
-- **While the pool has budget left, the paced accounts take work first**, ahead
-  of `ACCOUNTS_ROUTE_ORDER`, among those that can take it: a Claude account
-  under the 80% five-hour and 90% weekly ceilings, a Codex account the Codex
-  router would route to. First in line is an account that is draining (below),
-  soonest reset first; then the one furthest behind its own share of today, the
-  lowest burn ÷ share,
-  so an account the day has not used yet, a Codex one included, takes the work
-  next. Ties, and an account with no share, go by soonest weekly reset. A Claude
-  launch picks among the Claude accounts; `accounts lead` names the one
-  account, Claude or Codex, a launcher that can run either should use. A
-  running session moves only at its own wall, as before.
-- **An account in the last 48 hours of its week is drained.** What it leaves at
-  its reset is lost, so it brings all it has left to the day's budget, not an
-  even share; it leads the other paced accounts; and it keeps taking work once
-  the pool's budget is spent, up to the same five-hour and weekly ceilings as
-  any account. `ACCOUNTS_PACED_DRAIN_HOURS` sets the window; `0` turns
-  draining off. The board marks it `[paced, draining]`. Andrew, 2026-12-02
-  7:08pm PST, on a team account that reset with 16 points unused and another a
-  day from its reset with 23 left: "have they been burning down at the right
-  rate eacah day?", "fix that shit".
-- **A spent pool takes work again when nothing else can.** If the budget is
-  spent and every other account on the machine is walled (past its five-hour
-  or weekly ceiling), the paced accounts take work as before, rather than
-  leave a session with nowhere to run; the board marks them `[paced, past
-  today's budget]`. They step back as soon as another account has room. A
-  machine with no other account at all keeps the stop below. Andrew, 2026-12-03
-  1:41pm PST: "if the max account burns out - and we're past the daily cap for
-  teams - does it fallback to team? it should".
-- **Once the pool's burn reaches its budget the paced accounts that are not
-  draining take no work until the next local midnight.** New sessions and handoffs go to the
-  machine's other accounts, and `accounts lead` names a Codex account only if it
-  is not paced. A session running on a paced account moves at its
-  next handoff point, after any Workflow in flight finishes, however long that
-  takes. With no other account, the router does what it does when every account
-  is walled: it refuses a launch under `ACCOUNTS_STRICT_QUOTA=1` and stops a
-  running session once no Workflow is in flight, holds it under
-  `ACCOUNTS_HOLD_FOR_RESET=1` until midnight, and otherwise leaves it open.
+  poll. Its share is taken from the day's first reading, and later polls that
+  push the reset out do not change it.
+- **An account takes new work while its burn today is short of its own
+  share.** Each account stops at its own share, so one the router prefers, as
+  `ACCOUNTS_PREFER=codex` does for the Codex account, cannot take the others'
+  days: Codex is tried first only while it is short of its own share, and
+  while it is, a launcher that can run either sends its new work there.
+- **A Codex account's share opens through the day.** It takes work only while
+  its burn is short of what its share holds for the hours up to three hours
+  from now, by the same hour weights; the board marks it `[paced, ahead of
+  today's pace]` meanwhile. A Claude account's crowd is held back by the room
+  it has per session (below); nothing holds Codex passes back, and a pass runs
+  for hours, so a share open all morning let the morning's passes burn the
+  whole day's and the next days' too. On this week's replay, the Codex account
+  ran out 93 hours before its reset on the whole-day share and 23 hours before
+  on this one, against the 18 hours of lead it is paced to.
+- **While any paced account can take work, those that can go first**, ahead of
+  `ACCOUNTS_ROUTE_ORDER`, among the ones under the 80% five-hour ceiling, and,
+  for a Codex account, the ones the Codex router would route to. A paced Claude
+  account takes work up to its weekly wall, 100%, not the 90% ceiling other
+  accounts stop at, since it is paced to use all of it. First in line is an
+  account that is draining (below), soonest reset first; then those short of
+  their share. Within those, the most room per live session goes first, as
+  above. A paced Claude account leads only while it has at least one point of
+  room for each session it would then hold; past that it takes work in its
+  route group like any other account, so both team windows do not fill
+  together and send their crowds to the same place at once. A Claude launch
+  picks among the Claude accounts; `accounts lead` names the one account,
+  Claude or Codex, a launcher that can run either should use, by the same
+  order: draining first, then the one furthest behind its share.
+- **An account in the last 24 hours of its week is drained.** What it leaves at
+  its reset is lost, so its share is all it has left; it leads the other paced
+  accounts; and it keeps taking work past its share, up to the same ceilings as
+  above. `ACCOUNTS_PACED_DRAIN_HOURS` sets the window; `0` turns draining off.
+  The board marks it `[paced, draining]`. Andrew, 2026-12-02 7:08pm PST, on a
+  team account that reset with 16 points unused and another a day from its
+  reset with 23 left: "have they been burning down at the right rate eacah
+  day?", "fix that shit".
+- **An account past its share takes no new work until the next local
+  midnight.** New sessions and handoffs go to the machine's other accounts,
+  Max ones included, until they cannot take work either. A session already
+  running on it stays while its prompt cache is warm: a move rebuilds its whole
+  context on the account it lands on, since the cache is not shared between
+  accounts. Moving every running session off at once paid that rebuild for
+  each one and herded them onto one account.
+- **A session whose prompt cache has gone cold moves to where work should go.**
+  Under `accounts auto`, a session whose transcript and subagents have written
+  nothing for an hour, the prompt cache's lifetime, rebuilds its context on
+  resume wherever it runs, so a move costs it nothing extra. It moves when its
+  account takes no new work (past its share, excluded, or past the ceilings)
+  or when a paced account leads for new work and its own does not, such as a
+  team account whose five-hour window has reopened while the session sits on
+  a Max one. It moves to the account a handoff would pick, with no prompt, so
+  it resumes idle; one with a background shell or a Workflow in flight stays.
+  Warm sessions are never moved to rebalance, so work returns to a reopened
+  window through new launches and cold sessions, a few at a time. Andrew,
+  2026-12-17 1:43pm PST: "also switching all the time feels insane too",
+  "like that costs a ton in tokens", "because cahche isnt shared between
+  accounts".
+- **The pool takes Claude sessions again when nothing else can.** Once no paced
+  Claude account can take work and every other account on the machine is
+  walled (past its five-hour or weekly ceiling), the paced accounts take work
+  past their share rather than leave a session with nowhere to run; the board
+  marks them `[paced, past today's share]`. A Codex share left over does not
+  count here, since a Codex account cannot run a Claude session. They step
+  back as soon as another account has room. A machine with no other account
+  at all keeps the stop: the router does what it does when every account is
+  walled. Andrew, 2026-12-03 1:41pm PST: "if the max account burns out - and
+  we're past the daily cap for teams - does it fallback to team? it should".
 - **A day starts at local midnight** in the zone the status line shows times
   in (`STATUSLINE_TZ`, `~/.claude/statusline-tz`, `TZ`, else Pacific), never a
   server's UTC clock.
@@ -272,9 +321,7 @@ ACCOUNTS_PACED="acme-team-*"
   counts.
 - **Burn** is the rise in each account's weekly use since the day's first
   reading, at every reading: each `accounts poll` and each router check. Work
-  done between two readings shows at the next one, so the cut-off can run past
-  the budget by that much. A day that runs over leaves less for the days after,
-  and their budgets shrink to match.
+  done between two readings shows at the next one.
 - **Each finished day is kept** as one line of `~/.accounts/pacing-history.jsonl`:
   that day's ledger, with each account's first and last weekly reading, its
   share and its reset. A day's burn against its share, and what an account had
@@ -287,23 +334,31 @@ ACCOUNTS_PACED="acme-team-*"
   has a stale weekly figure (no good poll for 3 hours, Claude or Codex; a failed
   Codex poll keeps the last good figure beside its error) or no weekly reset
   leaves the machine routing as if unpaced until it reads again, and
-  `accounts status` says so. An account that needs a login, or is excluded, is
+  `accounts status` says so. A stale figure at 100% with its reset still ahead
+  counts as it is, since a week's use cannot fall before its reset: an account
+  last seen at its wall stays out, and the others stay paced. An account that needs a login, or is excluded, is
   left out of the pool.
 - **A pin outranks pacing**, as it outranks the order.
-- `accounts status` prints the day's standing, for example
-  `paced: acme-team-* — first (a week ending today, then the furthest behind its share); today's budget 19.5 points, 3.2 burned, 16.3 left`,
-  or, once it is spent,
-  `paced: acme-team-* — today's budget of 19.5 points is spent (20.1 burned); they take no work until Thu 12:00am PST`.
-  Each account in the pool is flagged `[paced]`, or `[paced, out for today]`
-  once the budget is spent, and a paced Codex account is listed below the
-  Claude ones as the board names it, `acme-team-1-codex`.
+- `accounts status` says in plain words why the pool is open or held back:
+  `paced: acme-team-* — first, each while short of its share of today, paced to run out at its own reset; today's budget 19.5 points, 3.2 burned, 16.3 left`;
+  once none can take more,
+  `paced: acme-team-* — each has used its share of today (today's budget 19.5 points, 20.1 burned); new work goes to the other accounts until Thu 12:00am PST`;
+  and, when nothing else can take a Claude session,
+  `paced: acme-team-* — no other account can take a Claude session, so each takes work past its share of today until one can (...)`.
+  Each account in the pool is flagged `[paced]` while it takes work,
+  `[paced, out for today]` once it has burned its share, `[paced, draining]`,
+  or `[paced, runs to its wall]` (below). A paced
+  Codex account is listed below the Claude ones as the board names it,
+  `acme-team-1-codex`, whatever its reading, at 100% or failed.
   The board's snapshot carries, for each account in the pool, whether the
   router would give it work now, so the account board, here and on a machine
   that shows this one as a remote board, colours each paced account's name:
-  green while it can take work, red once it cannot, because the pool's budget
-  for the day is spent (every paced name turns red) or the account itself is
-  past the ceilings above (a Claude account at 80% five-hour or 90% weekly, a
-  Codex account the Codex router would not route to). An account outside the
+  green while it can take work, red once it cannot, because it has used its
+  share of today or is past the ceilings above (a Claude account at 80%
+  five-hour or at its wall, a Codex account the Codex router would not route
+  to). The snapshot's `pacing.shares` holds each account's `burned` and
+  `share` for today, and `pacing.runs_to_wall` the accounts burning
+  their whole week on purpose. An account outside the
   pool keeps its usual name colour, and so does a paced one whose row is stale
   or whose board is too old to trust, since its figures cannot say. The board
   writes no pacing text; a machine that cannot pace ends its machine line with
@@ -311,7 +366,7 @@ ACCOUNTS_PACED="acme-team-*"
   `✓ best next` marker on the older account table, without
   `SHARED_ACCOUNT_SNAPSHOT=1`, does not follow pacing.
 - `accounts lead` prints `claude <label>` or `codex <label>` for the paced
-  account first in line while the pool has budget; otherwise `claude <label>`
+  account first in line while one can take work; otherwise `claude <label>`
   for the account `accounts status` names under `general:` if it is short of
   100% on both windows; otherwise `codex <label>` for the account the Codex
   router would pick, leaving out a paced-out one; otherwise `none`. With
@@ -322,8 +377,38 @@ ACCOUNTS_PACED="acme-team-*"
   and Claude, by the same steps as above, only when no Codex account can take
   the work. `claude`: Claude first by those steps, and Codex only when no
   Claude account can. `auto`, the default, is the order above. Pacing still
-  decides which accounts can take work; the preference picks among them.
+  decides which accounts can take work; the preference picks among them, so
+  `codex` puts the Codex account first only while it is short of its share.
   `accounts status` shows it on its first line as `prefer: <kind>`.
+
+## Running an account to its wall
+
+The router stops giving an account new work at 90% of its week, and moves a
+running session off it there, so a week shared with other machines or people
+keeps a margin. `ACCOUNTS_RUN_TO_WALL` names, as label patterns, the accounts
+that take work up to 100% instead, for one that only this machine spends:
+
+```bash
+ACCOUNTS_RUN_TO_WALL="acme-max-1"
+```
+
+Andrew, 2026-12-17 12:59pm PST, on which Max accounts should run to 0: one
+"drains to 0 is alright", and for the others "90% is fine". Every account it does not name,
+one added later included, keeps the 90% ceiling. `accounts status` prints the
+setting under the route order:
+`to wall: acme-max-1 — take work to 100% of the week; other unpaced accounts stop at 90%`. Paced accounts run to their
+wall without it, since they are paced to use all of it.
+
+Named on a paced account, by its board name (a Codex account reads
+`<label>-codex`), it lets that one account burn its whole week on purpose: it
+drains unpaced, leading the others and taking work whatever its share, and
+`accounts status` flags it `[paced, runs to its wall]` until the line is
+removed. Andrew, 2026-12-17 1:16pm PST: "ya i manually allowed codex to burn
+fully".
+
+```bash
+ACCOUNTS_RUN_TO_WALL="acme-max-1 acme-team-1-codex"
+```
 
 ## Naming this machine
 

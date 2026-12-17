@@ -534,7 +534,7 @@ def route_order() -> list[str]:
 def route_group(row: dict, order: list[str]) -> int:
     """Index of the first pattern the row's label matches. A label that matches none, or an
     account past the ceilings for receiving work, goes after them all."""
-    if not _rate_eligible(row["five_hour"], row["seven_day"]):
+    if not takes_general_work(row):
         return len(order)
     return next(
         (index for index, pattern in enumerate(order) if fnmatch.fnmatchcase(row["label"], pattern)),
@@ -550,8 +550,8 @@ def in_route_order(rows: list[dict], order: list[str] | None = None) -> list[dic
 
 def describe_route_order(order: list[str]) -> str:
     if not order:
-        return "most headroom first"
-    return f"{' → '.join([*order, 'rest'])}, most headroom first within each"
+        return "most room per live session first"
+    return f"{' → '.join([*order, 'rest'])}, most room per live session first within each"
 
 
 def declared_labels(blobs: dict | None = None) -> set[str]:
@@ -2092,6 +2092,7 @@ def route_rows(blobs: dict, active_label: str | None, now_ts: float) -> list[dic
     rows missing a rate axis are unpickable (_rate_eligible) and sort last."""
     resets = load_resets()
     session_limits = load_session_limits(now_ts)
+    to_wall = run_to_wall_patterns()
     rows = []
     for label, e in (blobs.get("accounts") or {}).items():
         key = f"{e.get('email')}|{e.get('org_uuid')}"
@@ -2116,6 +2117,7 @@ def route_rows(blobs: dict, active_label: str | None, now_ts: float) -> list[dic
                 "five_hour_limited": five_hour_limited,
                 "seven_day": effs["seven_day"],
                 "seven_day_resets_at": None if seven_day_reset is None else seven_day_reset.timestamp(),
+                "seven_day_cap": weekly_ceiling(label, to_wall),
                 "fable": effs["fable"],
                 # A canceled plan routes like a dead login; renderers name it apart.
                 "expired": canceled or entry_needs_login(e, now_ts),
@@ -2306,6 +2308,14 @@ def write_statusline_snapshot(blobs: dict, *, error: str | None) -> dict:
             "burned": round(pace.burned, 2),
             "closed": pace.closed,
             "draining": sorted(map(pool_name, pace.draining)),
+            "runs_to_wall": sorted(map(pool_name, pace.to_wall)),
+            "shares": {
+                pool_name(key): {
+                    "burned": round(burned, 2),
+                    "share": round(share, 2),
+                }
+                for key, (burned, share, _) in pace.standing.items()
+            },
             "fallback": pace.fallback,
             "since": int(pace.since),
             "until": int(pace.day_end),
@@ -2323,7 +2333,9 @@ def binding_pct(*pcts: float | None) -> float:
     return max(known) if known else float("inf")
 
 
-def _rate_eligible(five_hour: float | None, seven_day: float | None) -> bool:
+def _rate_eligible(
+    five_hour: float | None, seven_day: float | None, seven_day_cap: float | None = None
+) -> bool:
     """Usable for general work: headroom on BOTH rate windows. A maxed weekly
     blocks requests as hard as a maxed 5h, so an escape target must clear both
     or the switch just re-walls you (and, escaping onto the other axis's wall,
@@ -2332,8 +2344,32 @@ def _rate_eligible(five_hour: float | None, seven_day: float | None) -> bool:
         five_hour is not None
         and five_hour < RATE_CAP_PCT
         and seven_day is not None
-        and seven_day < SEVEN_DAY_CAP_PCT
+        and seven_day < (SEVEN_DAY_CAP_PCT if seven_day_cap is None else seven_day_cap)
     )
+
+
+def takes_general_work(row: dict) -> bool:
+    """A board row clears the ceilings for receiving general work, its own weekly ceiling included."""
+    return _rate_eligible(row["five_hour"], row["seven_day"], row.get("seven_day_cap", SEVEN_DAY_CAP_PCT))
+
+
+def named_to_wall() -> list[str]:
+    """Label patterns from ACCOUNTS_RUN_TO_WALL: accounts that burn their whole week. A paced one,
+    by its board name (a Codex account reads `<label>-codex`), drains to its wall unpaced."""
+    return _conf_var("ACCOUNTS_RUN_TO_WALL").split()
+
+
+def run_to_wall_patterns() -> list[str]:
+    """Accounts that take work until their week is spent rather than stopping at SEVEN_DAY_CAP_PCT:
+    the ones ACCOUNTS_RUN_TO_WALL names, and the paced accounts, which are paced to use all of it."""
+    return named_to_wall() + paced_patterns()
+
+
+def weekly_ceiling(label: str, patterns: list[str]) -> float:
+    """The weekly use at which LABEL stops taking work: its wall when PATTERNS name it."""
+    if any(fnmatch.fnmatchcase(label, pattern) for pattern in patterns):
+        return SESSION_HARD_LIMIT_PCT
+    return SEVEN_DAY_CAP_PCT
 
 
 def load_token_vault() -> dict:
@@ -2413,7 +2449,7 @@ def pick_profile_route(
                 row["fable"],
             ):
                 continue
-        elif not _rate_eligible(row["five_hour"], row["seven_day"]):
+        elif not takes_general_work(row):
             continue
         return row["label"]
     if require_fable:
@@ -2463,11 +2499,13 @@ def rank_profile_rows(
     require_fable: bool = False,
     order: list[str] | None = None,
     pace: Pace | None = None,
+    sessions: dict[str, int] | None = None,
 ) -> list[dict]:
     def score(row: dict) -> tuple:
         if require_fable:
             return _fable_rank(row)
         return (
+            crowding(row, sessions),
             binding_pct(row["five_hour"], row["seven_day"]),
             float("inf") if row["five_hour"] is None else row["five_hour"],
             row["label"],
@@ -2476,28 +2514,31 @@ def rank_profile_rows(
     ranked = in_route_order(sorted(rows, key=score), order)
     if require_fable or pace is None:
         return ranked
-    return paced_first(ranked, pace)
+    return paced_first(ranked, pace, sessions)
 
 
 # ── pacing ────────────────────────────────────────────────────────────────
-# ACCOUNTS_PACED names accounts a machine spends evenly over their weeks, Claude and Codex alike.
-# Each local day they share one budget, in points of weekly allowance (one point is 1% of an
-# account's week): for each, what it has left spread evenly over the time to its weekly reset,
-# today's part of it. The budget is the pool's alone, so one account may burn all of it. While
-# some is left the paced accounts lead routing, the one furthest behind its own share first;
-# once the pool's burn reaches it they take no work until the next local midnight. An account in
-# the last hours of its week (ACCOUNTS_PACED_DRAIN_HOURS) is drained instead: it brings all it has
-# left, leads the others, and takes work whatever the pool has burned, since what it leaves is
-# lost at its reset. Bad data leaves routing as if unpaced.
+# ACCOUNTS_PACED names accounts a machine spends to empty by their weekly resets, Claude and Codex
+# alike. Each local day every one of them gets its own share, in points of weekly allowance (one
+# point is 1% of an account's week): what it has left, spread over the hours to its reset less a
+# lead (ACCOUNTS_PACED_LEAD_HOURS) by how much work the machine does in each hour, today's part of
+# it. An account leads for new work while it is short of its share and has room for the sessions it
+# holds; past its share, new work goes to the machine's other accounts, and sessions already running
+# on it finish there. An account in the last hours of its week (ACCOUNTS_PACED_DRAIN_HOURS) is
+# drained instead: it leads the others and takes work whatever it has burned, since what it leaves
+# is lost at its reset. When no other account can take a Claude session, the pool takes it again.
+# Bad data leaves routing as if unpaced.
 
 PACING_PATH = HOME / ".accounts" / "pacing.json"
 PACING_LOCK_PATH = HOME / ".accounts" / "pacing.lock"
 # One line per finished day: that day's ledger, each account's first and last reading and its share.
 PACING_HISTORY_PATH = HOME / ".accounts" / "pacing-history.jsonl"
-DRAIN_HOURS_DEFAULT = 48.0
+DRAIN_HOURS_DEFAULT = 24.0
 HOME_ZONE = "America/Los_Angeles"
 # A Codex account's key in the pool: a Claude label holds no colon, so the two never collide.
 CODEX_POOL_PREFIX = "codex:"
+# How far ahead of now a Codex account's share opens; see Pace.due.
+CODEX_DUE_AHEAD_S = 3 * 3600.0
 WEEK_S = 7 * 24 * 3600.0
 # A weekly reset time that moves later by more than this, with use dropping, is a week reset early.
 # Polls move it by about a second; an early reset moves it by however long the week had run.
@@ -2514,34 +2555,44 @@ class Pace:
     problem: str | None = None
     # Each counted account's burn today, its share of today, and when its week resets.
     standing: dict[str, tuple[float, float, float]] = field(default_factory=dict)
-    # The counted accounts in the last hours of their week, which the day's budget never holds back.
+    # The counted accounts in the last hours of their week, which their share never holds back.
     draining: frozenset[str] = frozenset()
-    # The budget is spent and the machine's other accounts are all walled: the pool takes work again
-    # rather than leave it with nowhere to run.
+    # The draining accounts ACCOUNTS_RUN_TO_WALL names, burning their whole week on purpose.
+    to_wall: frozenset[str] = frozenset()
+    # No paced Claude account and no other account can take a Claude session: the paced Claude
+    # accounts take work again rather than leave it with nowhere to run.
     fallback: bool = False
+    # The part of its share each Codex account may have burned by now: no session room holds its
+    # passes back, so a share open all day would let a morning's passes burn the whole day's.
+    due: dict[str, float] = field(default_factory=dict)
+
+    def short(self, key: str) -> bool:
+        """Whether KEY is short of its own share of today, or a Codex account of what it is due."""
+        burned, share, _ = self.standing.get(key, (0.0, 0.0, 0.0))
+        return burned < self.due.get(key, share)
 
     @property
     def closed(self) -> bool:
-        return self.problem is None and self.burned >= self.budget
-
-    @property
-    def open(self) -> bool:
-        return self.problem is None and not self.closed
+        """Every account has used its own share of today."""
+        return self.problem is None and not any(map(self.short, self.standing))
 
     def takes(self, key: str) -> bool:
-        """Whether the pace lets KEY take work: the pool has budget left, KEY is draining, or no
-        other account can take the work."""
+        """Whether the pace lets KEY take work: KEY is short of its own share of today or draining,
+        or, for a Claude account, no other account can take the session. Each account stops at its
+        own share, so one the router prefers, as ACCOUNTS_PREFER=codex does, cannot use up the
+        others' days."""
         if self.problem is not None or key not in self.labels:
             return False
-        return not self.closed or key in self.draining or self.fallback
+        lifted = self.fallback and not key.startswith(CODEX_POOL_PREFIX)
+        return self.short(key) or key in self.draining or lifted
 
     def leads(self, row: dict) -> bool:
-        return self.takes(row["label"]) and _rate_eligible(row["five_hour"], row["seven_day"])
+        return self.takes(row["label"]) and takes_general_work(row)
 
     def lead_order(self, key: str) -> tuple:
         """Where a paced account that can take work stands in line: one that is draining first,
-        soonest reset first, since what it leaves is lost; then the one furthest behind its own
-        share of today. Ties, and an account with no share, go by soonest reset."""
+        soonest reset first, since what it leaves is lost; then the rest, the furthest behind its
+        share of today first. Ties, and an account with no share, go by soonest reset."""
         burned, share, resets_at = self.standing[key]
         if key in self.draining:
             return (0, 0.0, resets_at)
@@ -2555,24 +2606,49 @@ def paced_patterns() -> list[str]:
 
 def paced_drain_s() -> float:
     """How long before its weekly reset a paced account is drained, from ACCOUNTS_PACED_DRAIN_HOURS."""
-    raw = _conf_var("ACCOUNTS_PACED_DRAIN_HOURS").strip()
+    return max(0.0, _conf_float("ACCOUNTS_PACED_DRAIN_HOURS", DRAIN_HOURS_DEFAULT)) * 3600.0
+
+
+def _conf_float(name: str, default: float) -> float:
+    raw = _conf_var(name).strip()
     try:
-        hours = float(raw) if raw else DRAIN_HOURS_DEFAULT
+        return float(raw) if raw else default
     except ValueError:
-        hours = DRAIN_HOURS_DEFAULT
-    return max(0.0, hours) * 3600.0
+        return default
+
+
+def paced_demand() -> Demand:
+    """How the work falls across the week, from ACCOUNTS_PACED_WEEKEND, ACCOUNTS_PACED_NIGHT and
+    ACCOUNTS_PACED_NIGHT_HOURS (`<from>-<to>`, local o'clock)."""
+    night_from, night_to = DEMAND_DEFAULT.night_from, DEMAND_DEFAULT.night_to
+    raw = _conf_var("ACCOUNTS_PACED_NIGHT_HOURS").strip()
+    if re.fullmatch(r"\d{1,2}-\d{1,2}", raw):
+        first, last = (int(part) for part in raw.split("-"))
+        if first <= 23 and last <= 23:
+            night_from, night_to = first, last
+    return Demand(
+        weekend=max(0.0, _conf_float("ACCOUNTS_PACED_WEEKEND", DEMAND_DEFAULT.weekend)),
+        night=max(0.0, _conf_float("ACCOUNTS_PACED_NIGHT", DEMAND_DEFAULT.night)),
+        night_from=night_from,
+        night_to=night_to,
+    )
+
+
+def paced_lead_s() -> float:
+    """How long before its weekly reset a paced account is paced to run out, from ACCOUNTS_PACED_LEAD_HOURS."""
+    return max(0.0, _conf_float("ACCOUNTS_PACED_LEAD_HOURS", LEAD_HOURS_DEFAULT)) * 3600.0
 
 
 def pacing_excludes(pace: Pace | None) -> set[str]:
-    """The paced accounts today's spent budget holds back: all of them but the ones draining, and
-    none while the machine's other accounts are all walled."""
-    if pace is None or not pace.closed or pace.fallback:
+    """The paced accounts the pace holds back from new work: each one that has used its share of
+    today, unless it is draining, and none while the machine's other accounts are all walled."""
+    if pace is None or pace.problem is not None:
         return set()
-    return set(pace.labels - pace.draining)
+    return {key for key in pace.labels if not pace.takes(key)}
 
 
 def paced_out_codex(pace: Pace | None) -> set[str]:
-    """The Codex labels of the paced accounts once today's budget is spent."""
+    """The Codex labels of the paced accounts the pace holds back from new work."""
     return {
         key.removeprefix(CODEX_POOL_PREFIX)
         for key in pacing_excludes(pace)
@@ -2647,15 +2723,49 @@ def paced_takes_work(rows: list[dict], pace: Pace, now: float) -> dict[str, bool
     return takes_work
 
 
-def paced_first(rows: list[dict], pace: Pace) -> list[dict]:
-    """ROWS with the paced accounts that can take work in front, in the pace's order."""
+def leads_now(pace: Pace, row: dict, sessions: dict[str, int] | None) -> bool:
+    """Whether a paced account goes ahead of the route order for the next session: the pace lets it
+    take work and it has SPILL_ROOM_PER_SESSION of room for each session it would then hold. Past
+    that it takes work in its route group like any other account, so the team windows do not fill
+    together and send their crowds to the same place at once."""
+    return pace.leads(row) and headroom(row) / ((sessions or {}).get(row["label"], 0) + 1) >= SPILL_ROOM_PER_SESSION
+
+
+def paced_first(rows: list[dict], pace: Pace, sessions: dict[str, int] | None = None) -> list[dict]:
+    """ROWS with the paced accounts that lead in front, by the pace's tiers, the least crowded
+    first within a tier."""
 
     def key(row: dict) -> tuple:
-        if pace.leads(row):
-            return (0, *pace.lead_order(row["label"]))
-        return (1,)
+        if not leads_now(pace, row, sessions):
+            return (1,)
+        tier, *rest = pace.lead_order(row["label"])
+        return (0, tier, crowding(row, sessions), *rest)
 
     return sorted(rows, key=key)
+
+
+def headroom(row: dict) -> float:
+    """How far ROW is from where it stops taking work, on the tighter of its windows: RATE_CAP_PCT
+    on the five-hour one, and its own weekly ceiling. Negative past either; minus infinity unknown."""
+    if row["five_hour"] is None or row["seven_day"] is None:
+        return float("-inf")
+    return min(RATE_CAP_PCT - row["five_hour"], row.get("seven_day_cap", SEVEN_DAY_CAP_PCT) - row["seven_day"])
+
+
+def crowding(row: dict, sessions: dict[str, int] | None) -> float:
+    """Live sessions on ROW's account per point of its headroom, the one being placed included
+    (SESSIONS, label -> count). Least crowded first spreads a crowd placed between two polls, which
+    move no figure, over every account with room instead of piling it onto the one with the most."""
+    return ((sessions or {}).get(row["label"], 0) + 1) / max(headroom(row), 1e-9)
+
+
+def lease_counts(leases: list[dict], skip_pid: int | None = None) -> dict[str, int]:
+    """Live sessions per account, leaving out SKIP_PID's own, which is the session being placed."""
+    counts: dict[str, int] = {}
+    for lease in leases:
+        if lease.get("pid") != skip_pid and isinstance(lease.get("label"), str):
+            counts[lease["label"]] = counts.get(lease["label"], 0) + 1
+    return counts
 
 
 def pacing_zone():
@@ -2676,9 +2786,57 @@ def local_day(now: float, zone) -> tuple[str, float, float]:
     return today.isoformat(), start.timestamp(), end.timestamp()
 
 
-def _paced_window(start: float, start_pct: float, pct: float, resets_at: float, day_end: float) -> dict:
-    """Today's share of one weekly window: what it has left at START, spread evenly to its reset."""
-    covered = min(1.0, (day_end - start) / (resets_at - start))
+@dataclass(frozen=True)
+class Demand:
+    """How much work the machine does in a local hour, against a weekday daytime hour's 1: a weekend
+    hour weighs WEEKEND, a night hour (NIGHT_FROM to NIGHT_TO o'clock) NIGHT, a weekend night both."""
+
+    weekend: float = 1.0
+    night: float = 1.0
+    night_from: int = 0
+    night_to: int = 0
+
+    def at(self, moment: datetime) -> float:
+        hour = moment.hour
+        if self.night_from <= self.night_to:
+            is_night = self.night_from <= hour < self.night_to
+        else:
+            is_night = hour >= self.night_from or hour < self.night_to
+        return (self.weekend if moment.weekday() >= 5 else 1.0) * (self.night if is_night else 1.0)
+
+    def span(self, start: float, end: float, zone) -> float:
+        """The work the hours from START to END hold, in weekday daytime hours."""
+        total = 0.0
+        moment = start
+        while moment < end:
+            # Whole hours on the epoch are whole local hours in any zone with a whole-hour offset.
+            step_end = min(end, (math.floor(moment / 3600.0) + 1) * 3600.0)
+            total += (step_end - moment) / 3600.0 * self.at(datetime.fromtimestamp(moment, zone))
+            moment = step_end
+        return total
+
+
+EVEN_DEMAND = Demand()
+# Set from this machine's measured work by hour, and the lead by replaying a week of it; see docs/accounts.md.
+DEMAND_DEFAULT = Demand(weekend=0.05, night=0.15, night_from=2, night_to=10)
+LEAD_HOURS_DEFAULT = 18.0
+
+
+def _paced_window(
+    start: float,
+    start_pct: float,
+    pct: float,
+    resets_at: float,
+    day_end: float,
+    zone=timezone.utc,
+    demand: Demand = EVEN_DEMAND,
+    lead_s: float = 0.0,
+) -> dict:
+    """Today's share of one weekly window: what it has left at START, spread over the hours to LEAD_S
+    before its reset by the work each hour holds, so today gets the part its own hours are worth."""
+    finish = resets_at - lead_s
+    whole = demand.span(start, finish, zone)
+    covered = 1.0 if day_end >= finish or whole <= 0 else demand.span(start, day_end, zone) / whole
     return {
         "from": start,
         "start_pct": start_pct,
@@ -2689,11 +2847,20 @@ def _paced_window(start: float, start_pct: float, pct: float, resets_at: float, 
 
 
 def advance_pacing(
-    ledger: dict | None, rows: list[dict], now: float, zone, drain_s: float = DRAIN_HOURS_DEFAULT * 3600.0
+    ledger: dict | None,
+    rows: list[dict],
+    now: float,
+    zone,
+    drain_s: float = DRAIN_HOURS_DEFAULT * 3600.0,
+    demand: Demand = EVEN_DEMAND,
+    lead_s: float = 0.0,
+    to_wall: list[str] | None = None,
 ) -> tuple[dict, Pace]:
     """Today's ledger once ROWS, the paced accounts that can take work, are read into it, and
     the pace it gives. A ledger from another day starts over. An account whose week ends within
-    DRAIN_S is draining: its share is all its week had left when today's count of it began."""
+    DRAIN_S, or whose board name a TO_WALL pattern matches, is draining: its share is all its week
+    had left when today's count of it began. A stale figure at the wall still counts, since a
+    week's figure cannot fall before its reset."""
     day, _, day_end = local_day(now, zone)
     if ledger is not None and ledger.get("day") == day:
         ledger = copy.deepcopy(ledger)
@@ -2705,23 +2872,31 @@ def advance_pacing(
     for row in rows:
         label, pct, resets_at = row["label"], row["seven_day"], row.get("seven_day_resets_at")
         windows = windows_by_label.get(label)
-        if row.get("stale") or pct is None or resets_at is None or (not windows and resets_at <= now):
+        at_wall = pct is not None and pct >= 100.0 and resets_at is not None and resets_at > now
+        stale = row.get("stale") and not at_wall
+        if stale or pct is None or resets_at is None or (not windows and resets_at <= now):
             unknown.append(label)
             continue
         if not windows:
-            windows_by_label[label] = [_paced_window(now, pct, pct, resets_at, day_end)]
+            windows_by_label[label] = [_paced_window(now, pct, pct, resets_at, day_end, zone, demand, lead_s)]
         elif windows[-1]["resets_at"] <= now < resets_at:
             # The week turned over today: a fresh allowance, counted from the moment it began.
-            windows.append(_paced_window(windows[-1]["resets_at"], 0.0, pct, resets_at, day_end))
+            windows.append(_paced_window(windows[-1]["resets_at"], 0.0, pct, resets_at, day_end, zone, demand, lead_s))
         elif now < windows[-1]["resets_at"]:
             last = windows[-1]
             if resets_at > last["resets_at"] + EARLY_RESET_MIN_S and pct < last["last_pct"]:
                 # The week was reset early, as a banked reset does: a fresh allowance from that moment.
-                windows.append(_paced_window(resets_at - WEEK_S, 0.0, pct, resets_at, day_end))
+                windows.append(_paced_window(resets_at - WEEK_S, 0.0, pct, resets_at, day_end, zone, demand, lead_s))
             else:
                 last["last_pct"] = max(last["last_pct"], pct)
         counted.append(label)
-    draining = frozenset(label for label in counted if windows_by_label[label][-1]["resets_at"] - now <= drain_s)
+    burning = frozenset(
+        label for label in counted
+        if any(fnmatch.fnmatchcase(pool_name(label), pattern) for pattern in to_wall or [])
+    )
+    draining = burning | frozenset(
+        label for label in counted if windows_by_label[label][-1]["resets_at"] - now <= drain_s
+    )
 
     def share(label: str) -> float:
         *earlier, last = windows_by_label[label]
@@ -2736,6 +2911,13 @@ def advance_pacing(
         )
         for label in counted
     }
+
+    def due(label: str) -> float:
+        start = windows_by_label[label][0]["from"]
+        whole = demand.span(start, day_end, zone)
+        part = demand.span(start, min(now + CODEX_DUE_AHEAD_S, day_end), zone)
+        return standing[label][1] * part / whole if whole > 0 else standing[label][1]
+
     problem = None
     if unknown:
         problem = f"no fresh weekly figure for {', '.join(sorted(map(pool_name, unknown)))}"
@@ -2750,6 +2932,8 @@ def advance_pacing(
         problem=problem,
         standing=standing,
         draining=draining,
+        to_wall=burning,
+        due={label: due(label) for label in counted if label.startswith(CODEX_POOL_PREFIX) and label not in draining},
     )
     return ledger, pace
 
@@ -2787,12 +2971,16 @@ def pacing_today(rows: list[dict] | None = None, now: float | None = None) -> Pa
         with open(PACING_LOCK_PATH, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             ledger = _load_pacing()
-            updated, pace = advance_pacing(ledger, paced, now, pacing_zone(), paced_drain_s())
+            updated, pace = advance_pacing(
+                ledger, paced, now, pacing_zone(), paced_drain_s(), paced_demand(), paced_lead_s(), named_to_wall()
+            )
             others = [
                 row for row in rows
                 if row["label"] not in pace.labels and not row["expired"] and row["label"] not in excludes
             ]
-            if pace.closed and others and not any(_rate_eligible(row["five_hour"], row["seven_day"]) for row in others):
+            # Judged on the Claude accounts alone: a Codex share left over cannot run a Claude session.
+            claude_open = any(pace.leads(row) for row in paced if not row["label"].startswith(CODEX_POOL_PREFIX))
+            if pace.problem is None and not claude_open and others and not any(takes_general_work(row) for row in others):
                 pace = replace(pace, fallback=True)
             if ledger is not None and ledger.get("day") != updated["day"]:
                 with open(PACING_HISTORY_PATH, "a", opener=lambda path, flags: os.open(path, flags, 0o600)) as history:
@@ -2802,14 +2990,6 @@ def pacing_today(rows: list[dict] | None = None, now: float | None = None) -> Pa
         return pace
     except Exception as exc:
         return Pace(frozenset(), 0.0, 0.0, now, now, problem=f"pacing could not run ({exc})")
-
-
-def profile_paced_out(label: str) -> bool:
-    """True when LABEL is paced and today's budget is spent, so its session should move."""
-    try:
-        return label in pacing_excludes(pacing_today())
-    except Exception:
-        return False
 
 
 def _clock(epoch: float, zone, today: str) -> str:
@@ -2826,23 +3006,23 @@ def describe_pace(pace: Pace, patterns: list[str]) -> str:
     zone = pacing_zone()
     today, day_start, _ = local_day(time.time(), zone)
     draining = ", ".join(sorted(map(pool_name, pace.draining)))
+    figures = f"today's budget {pace.budget:.1f} points, {pace.burned:.1f} burned"
     if pace.fallback:
         return (
-            f"{head} — today's budget of {pace.budget:.1f} points is spent ({pace.burned:.1f} burned),"
-            " but no other account can take work, so they take it until one can"
+            f"{head} — no other account can take a Claude session, so each takes work past its share"
+            f" of today until one can ({figures})"
         )
     if pace.closed:
         return (
-            f"{head} — today's budget of {pace.budget:.1f} points is spent ({pace.burned:.1f} burned);"
-            f" they take no work until {_clock(pace.day_end, zone, today)}"
+            f"{head} — each has used its share of today ({figures}); new work goes to"
+            f" the other accounts until {_clock(pace.day_end, zone, today)}"
             + (f", but {draining} drains on to its reset" if draining else "")
         )
     counted = f", counted from {_clock(pace.since, zone, today)}" if pace.since > day_start else ""
     return (
-        f"{head} — first (a week in its last hours, then the furthest behind its share);"
+        f"{head} — first, each while short of its share of today, paced to run out at its own reset;"
         + (f" draining {draining};" if draining else "")
-        + f" today's budget {pace.budget:.1f} points,"
-        f" {pace.burned:.1f} burned, {pace.budget - pace.burned:.1f} left{counted}"
+        + f" {figures}, {pace.budget - pace.burned:.1f} left{counted}"
     )
 
 
@@ -3532,10 +3712,14 @@ def select_profile(
     prefer_fable: bool | None = None,
     lease_pid: int | None = None,
     force_label: str | None = None,
+    depart_from: str | None = None,
+    margin_pct: float = 0.0,
 ) -> dict | None:
     """Pick a routable profile, confirming a stale candidate if nothing else
     qualifies. The first pass is network-free; the retry only happens when
-    staleness alone is what left no candidate."""
+    staleness alone is what left no candidate. DEPART_FROM moves a session off
+    that account to handoff_target's pick, made under the same lock as the
+    lease, so sessions leaving a wall together each see the ones moved before."""
     effective_avoid = set(avoid_labels or ())
     ignore_policy = False
     effective_force_label = force_label
@@ -3546,6 +3730,8 @@ def select_profile(
         lease_pid=lease_pid,
         force_label=effective_force_label,
         ignore_policy=ignore_policy,
+        depart_from=depart_from,
+        margin_pct=margin_pct,
     )
     if (
         picked is not None
@@ -3563,7 +3749,7 @@ def select_profile(
             force_label=effective_force_label,
             ignore_policy=ignore_policy,
         )
-    if picked is not None or (force_label is not None and not ignore_policy):
+    if picked is not None or ((force_label is not None or depart_from is not None) and not ignore_policy):
         return picked
     if not confirm_stale_candidate(
         excludes=excluded_labels() | effective_avoid,
@@ -3588,6 +3774,8 @@ def _select_profile_once(
     lease_pid: int | None = None,
     force_label: str | None = None,
     ignore_policy: bool = False,
+    depart_from: str | None = None,
+    margin_pct: float = 0.0,
 ) -> dict | None:
     avoid_labels = avoid_labels or set()
     with locked():
@@ -3597,6 +3785,10 @@ def _select_profile_once(
         if ignore_policy:
             pin = None
             force_pin = False
+        elif depart_from is not None:
+            force_label = handoff_target(depart_from, require_fable=require_fable, margin_pct=margin_pct)
+            if force_label is None:
+                return None
         if force_label is not None:
             pin = force_label
             force_pin = True
@@ -3617,6 +3809,7 @@ def _select_profile_once(
             require_fable=prefer_fable,
             order=order,
             pace=pace,
+            sessions=lease_counts(leases, lease_pid),
         )
         if prefer_fable and not require_fable:
             rows = _fable_first(rows, order)
@@ -3692,7 +3885,7 @@ def _profile_row_eligible(
                 row["fable"],
             )
             if require_fable
-            else _rate_eligible(row["five_hour"], row["seven_day"])
+            else takes_general_work(row)
         )
     )
 
@@ -3721,7 +3914,7 @@ def profile_general_exhausted(label: str) -> bool:
         return bool(
             row
             and not row.get("stale")
-            and not _rate_eligible(row["five_hour"], row["seven_day"])
+            and not takes_general_work(row)
         )
     except Exception:
         return False
@@ -3784,7 +3977,8 @@ def next_routable_at(*, require_fable: bool = False, now_ts: float | None = None
             if marker in limits
         ]
     pace = pacing_today(now=now_ts)
-    if pace is not None and pace.closed:
+    # A paced account out for today takes work again at the next local midnight.
+    if pacing_excludes(pace):
         moments.append(pace.day_end)
     ahead = [moment for moment in moments if moment > now_ts]
     return min(ahead) if ahead else None
@@ -3804,10 +3998,19 @@ def profile_near_wall(label: str) -> bool:
         return bool(
             row
             and not row.get("stale")
-            and binding_pct(row["five_hour"], row["seven_day"]) >= DEPART_PCT
+            and departs(row)
         )
     except Exception:
         return False
+
+
+def departs(row: dict) -> bool:
+    """A session leaves at DEPART_PCT on either window, or at the wall for an account that runs to it."""
+    cap = row.get("seven_day_cap", SEVEN_DAY_CAP_PCT)
+    weekly_bar = DEPART_PCT if cap <= SEVEN_DAY_CAP_PCT else cap
+    return any(
+        pct is not None and pct >= bar for pct, bar in ((row["five_hour"], DEPART_PCT), (row["seven_day"], weekly_bar))
+    )
 
 
 def handoff_target(
@@ -3822,11 +4025,15 @@ def handoff_target(
         order = route_order()
         rows = route_rows(blobs, current_label, time.time())
         pace = pacing_today(rows)
+        sessions = lease_counts(load_session_leases())
+        # The session asking holds one of its own account's leases; it is the one being placed.
+        sessions[current_label] = max(0, sessions.get(current_label, 0) - 1)
         rows = rank_profile_rows(
             rows,
             require_fable=require_fable,
             order=order,
             pace=pace,
+            sessions=sessions,
         )
         excludes = excluded_labels() | pacing_excludes(pace)
         current = next(
@@ -3839,14 +4046,11 @@ def handoff_target(
             and _profile_row_eligible(
                 current,
                 current_label,
-                excludes,
+                excluded_labels(),
                 require_fable=True,
             )
         ):
-            if (
-                binding_pct(current["five_hour"], current["seven_day"])
-                < DEPART_PCT
-            ):
+            if not departs(current):
                 return None
             # Leaving a rate wall, not a fable ceiling: fable ranking ignores
             # the rate axes, so the move must buy rate runway to be worth it —
@@ -3860,16 +4064,14 @@ def handoff_target(
             chosen = next((row for row in rows if row["label"] == target), None)
             if chosen is None:
                 return False
-            gain = binding_pct(current["five_hour"], current["seven_day"]) - binding_pct(
-                chosen["five_hour"], chosen["seven_day"]
-            )
-            return gain >= margin_pct
+            # Measured against each account's own ceiling, so one that runs to its wall counts its last 10%.
+            return headroom(chosen) - headroom(current) >= margin_pct
 
         # The first group with an account that can take the session decides, unless that
         # account buys too little runway; then a later group gets its turn. Paced accounts
-        # with today's budget left come before every group.
+        # short of today's share, with room for the sessions they hold, come before every group.
         lead = {
-            row["label"] for row in rows if pace is not None and not require_fable and pace.leads(row)
+            row["label"] for row in rows if pace is not None and not require_fable and leads_now(pace, row, sessions)
         }
         groups = [rows] if pin is not None else [
             [row for row in rows if row["label"] in lead],
@@ -3895,6 +4097,27 @@ def handoff_target(
         return None
     except Exception:
         return None
+
+
+def rehome_wanted(label: str) -> bool:
+    """Whether a session on LABEL whose prompt cache has gone cold should move: its account takes no
+    new work now, or a paced account takes work while LABEL is not one of them. A cold session's move
+    rebuilds nothing a resume on LABEL would not, so this is how work returns to a team account whose
+    window has reopened."""
+    try:
+        rows = route_rows(load_blobs(), label, time.time())
+        pace = pacing_today(rows)
+        current = next((row for row in rows if row["label"] == label), None)
+        if current is None:
+            return False
+        if label in excluded_labels() | pacing_excludes(pace) or not takes_general_work(current):
+            return True
+        if pace is None:
+            return False
+        sessions = lease_counts(load_session_leases())
+        return not pace.leads(current) and any(leads_now(pace, row, sessions) for row in rows if row["label"] != label)
+    except Exception:
+        return False
 
 
 def cmd_pick_env(args) -> None:
@@ -3928,6 +4151,8 @@ def cmd_pick_env(args) -> None:
 # weekly axis gets a looser ceiling instead of blocking an otherwise-fresh
 # account.
 RATE_CAP_PCT = 80.0
+# Five-hour and weekly points of room per live session below which a paced account stops leading.
+SPILL_ROOM_PER_SESSION = 1.0
 SEVEN_DAY_CAP_PCT = 90.0
 # Above this on either axis an account is genuinely walled and never a
 # last-resort pick.
@@ -4027,7 +4252,9 @@ def cmd_auto(_args) -> None:
     ]
     pace = pacing_today(rows)
     pick = pick_profile_route(
-        rank_profile_rows(rows, pace=pace), excluded_labels() | pacing_excludes(pace), None
+        rank_profile_rows(rows, pace=pace, sessions=lease_counts(load_session_leases())),
+        excluded_labels() | pacing_excludes(pace),
+        None,
     )
     save_mode("auto", None)
     print("AUTO — supervised sessions use the freshest safe account")
@@ -4046,7 +4273,7 @@ def cmd_fable(_args) -> None:
     order = route_order()
     rows = in_route_order(rows, order)
     if pace is not None:
-        rows = paced_first(rows, pace)
+        rows = paced_first(rows, pace, lease_counts(load_session_leases()))
     usable = sorted(
         (
             r
@@ -4208,7 +4435,7 @@ def _status_board() -> tuple[list[dict], Pace | None, list[str]]:
     )
     pace = pacing_today(rows)
     if pace is not None:
-        rows = paced_first(rows, pace)
+        rows = paced_first(rows, pace, lease_counts(load_session_leases()))
     return rows, pace, order
 
 
@@ -4238,11 +4465,18 @@ def pool_flag(key: str, pace: Pace | None) -> str:
     """How status marks a member of today's pool: taking work, or out for the day."""
     if pace is None or pace.problem is not None or key not in pace.labels:
         return ""
+    if key in pace.to_wall:
+        return "  [paced, runs to its wall]"
     if key in pace.draining:
         return "  [paced, draining]"
-    if pace.fallback:
-        return "  [paced, past today's budget]"
-    return "  [paced, out for today]" if pace.closed else "  [paced]"
+    if pace.takes(key) and not pace.short(key):
+        return "  [paced, past today's share]"
+    burned, share, _ = pace.standing.get(key, (0.0, 0.0, 0.0))
+    if not pace.short(key) and burned < share:
+        return "  [paced, ahead of today's pace]"
+    if not pace.short(key):
+        return "  [paced, out for today]"
+    return "  [paced]"
 
 
 def cmd_status(_args) -> None:
@@ -4253,6 +4487,8 @@ def cmd_status(_args) -> None:
         f"   fable: {next_fable or '(none free)'}"
     )
     print(f"order: {describe_route_order(order)}")
+    if named_to_wall():
+        print(f"to wall: {' '.join(named_to_wall())} — take work to 100% of the week; other unpaced accounts stop at 90%")
     codex_rows = []
     if pace is not None:
         print(describe_pace(pace, paced_patterns()))
