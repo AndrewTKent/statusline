@@ -162,8 +162,8 @@ Written by `accounts.pacing_today()` on a machine with `ACCOUNTS_PACED`, at ever
 `accounts poll` and every router check, under `pacing.lock`, and replaced whole.
 It holds one local day: each paced account's weekly windows read that day, with
 when counting began (`from`), the weekly use then (`start_pct`), the highest use
-read since (`last_pct`), the window's reset, and the day's `share` it brings, in
-points of weekly allowance.
+read since (`last_pct`), the window's reset, and the account's own `share` of
+the day, in points of weekly allowance.
 
 ```json
 {
@@ -178,11 +178,15 @@ points of weekly allowance.
 }
 ```
 
-The budget is the sum of the shares and the burn the sum of `last_pct − start_pct`.
+An account's burn is the sum of its windows' `last_pct − start_pct`; it takes new
+work while that is short of its share, a Codex account while it is short of the
+part of its share due by three hours from now. The budget `accounts status` prints is the
+sum of the shares.
 A ledger from another day starts over; a window whose reset passed and whose next
 reading names a later one gets a second window from that reset, at 0%. The
 snapshot carries the result as `pacing` (`patterns`, `budget`, `burned`, `closed`,
-`since`, `until`, `problem`), which the account boards render and
+`draining`, `runs_to_wall`, `shares` with each account's `burned` and `share`,
+`fallback`, `since`, `until`, `problem`, `takes_work`), which the account boards render and
 `bin/remote_jobs.py` reads for when a paced account takes work again; with
 `ACCOUNTS_PACED` unset there is no `pacing` key and no ledger.
 
@@ -234,7 +238,7 @@ session cooperating; the one read from off it is each lane PR's state on GitHub:
 | `state` | while a read it depends on fails, the last publish's (see below); otherwise `report.md` first, the word of its first `status:` line when that is `done`, `blocked`, `paused` (its owner told the lane to wait) or `stopped` (what `handoff.sh stop` writes), else the tmux session and the router or Codex process under its panes (both → running; no session in a `tmux list-panes` that answered, or that said no server runs → gone; the session without either → gone, or waiting for a stacked lane or for a lane whose launcher is between runs, paused at the quota wall or short of one); either `gone` reads `starting` instead while the job is under `LAUNCH_WINDOW_S` (300s) past its `sent_at` and no earlier publish listed a tmux session for that send, since the sender writes `job.json` before it starts the session; `held` and `queued` come from the router state and the lane queue; a running job whose pane the pane reader agent-workflows installs (`~/handoffs/lane-pane.sh state <session>`) sees at a permission dialog → prompt, and with no reader installed the state is unchanged |
 | `started` | the `sent_at` of the send a publish has listed the job's tmux session for, kept from publish to publish; 0 until one has, so a lane sent again under its slug starts over |
 | `stale_since`, `reads_failed` | 0 and `[]` when every read the row needs answered; see below |
-| `quota` | the launcher's `quota-wait.json` (`since`, `next_poll`, and `walled`, the `claude` and `codex` it names, none until the launcher finds a wall), counted only while it is no more than 120s past its next poll and its pid is a process started before the file's last write, under one of the job's panes; `resumes_at` is when the first account in a walled pool frees, by this machine's own `~/.accounts/statusline-snapshot.json` and `~/.codex-accounts/usage.json` and each router's own pick rules: Claude walls at `accounts.HARD_WALL_PCT` on either window, with a polled null 5-hour window read as 0 and expired, canceled and stale rows skipped, and a paced account no earlier than the snapshot's `pacing.until` while `pacing.closed` holds; Codex walls at 100% on either window, with errored, stale and flagged rows skipped (0 when they name no reset ahead); `{}` on every other job |
+| `quota` | the launcher's `quota-wait.json` (`since`, `next_poll`, and `walled`, the `claude` and `codex` it names, none until the launcher finds a wall), counted only while it is no more than 120s past its next poll and its pid is a process started before the file's last write, under one of the job's panes; `resumes_at` is when the first account in a walled pool frees, by this machine's own `~/.accounts/statusline-snapshot.json` and `~/.codex-accounts/usage.json` and each router's own pick rules: Claude walls at `accounts.HARD_WALL_PCT` on either window, with a polled null 5-hour window read as 0 and expired, canceled and stale rows skipped, and a paced account no earlier than the snapshot's `pacing.until` while its `pacing.shares` burn has reached its share, unless it is draining, the pool has fallen back, or pacing has a problem (a snapshot with no `shares` falls back to `pacing.closed`); Codex walls at 100% on either window, with errored, stale and flagged rows skipped (0 when they name no reset ahead); `{}` on every other job |
 | `head` | `git rev-parse --short HEAD` in the job's worktree |
 | `unpushed` | `git rev-list --count HEAD --not --remotes` in the job's worktree, also excluding every commit the reflog of `origin/<branch>` names, and the reflog of `<branch>` itself while it matches `origin/<branch>`, for the branch the worktree is on and the one `job.json` names: commits no remote-tracking ref holds or held. A worktree left on a lane's pre-squash or pre-rebase commits, which the PR's pushed head has replaced, reads 0 |
 | `updated_at` | the newest mtime in the job's dir and its session's workflow journals, leaving out what the lane did not write: what `handoff.sh` writes on send, adopt and `stop --keep` (`brief.md`, `job.json`, `launch.sh` and the scripts it installs beside them, `keep`) and what agent-workflows' lane-retire sweep writes (`pr.json`, `reaped.md`, `retired.txt`) |

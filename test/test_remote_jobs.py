@@ -365,6 +365,44 @@ class TestState:
 
         assert only_job(remote_jobs.build(2000.0))["quota"]["resumes_at"] == 3600
 
+    @pytest.mark.parametrize(
+        "burned,held_by,resumes_at",
+        [
+            (1.0, {}, 2600),
+            (2.0, {}, 3600),
+            (2.0, {"closed": True, "draining": ["team-1"]}, 2600),
+            (2.0, {"closed": True, "fallback": True}, 2600),
+            (2.0, {"problem": "no fresh weekly figure for team-2"}, 2600),
+        ],
+        ids=["short", "past-its-share", "draining", "fallback", "pace-with-a-problem"],
+    )
+    def test_a_lane_walled_while_a_paced_account_is_out_for_the_day_resumes_at_its_midnight(
+        self, box, monkeypatch, burned, held_by, resumes_at
+    ):
+        write_job(box)
+        write_quota_wait(box, walled=["claude"])
+        write_process(box, LAUNCHER, PANE)
+        live(monkeypatch, "demo")
+        five_hour = {"used_pct": 100.0, "resets_at": iso(2600), "stale": False}
+        seven_day = {"used_pct": 10.0, "resets_at": iso(9000), "stale": False}
+        (box / ".accounts").mkdir(parents=True, exist_ok=True)
+        (box / ".accounts" / "statusline-snapshot.json").write_text(
+            json.dumps(
+                {
+                    "accounts": {"team-1": {"five_hour": five_hour, "seven_day": seven_day}},
+                    "pacing": {
+                        "patterns": ["team-*"],
+                        "closed": False,
+                        "until": 3600,
+                        "shares": {"team-1": {"burned": burned, "share": 2.0}},
+                        **held_by,
+                    },
+                }
+            )
+        )
+
+        assert only_job(remote_jobs.build(2000.0))["quota"]["resumes_at"] == resumes_at
+
     @pytest.mark.parametrize("walled,published", [(None, []), (["gpu", "claude"], ["claude"])])
     def test_a_marker_names_only_the_pools_it_knows(self, box, walled, published):
         directory = write_job(box)

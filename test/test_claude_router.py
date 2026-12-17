@@ -734,17 +734,14 @@ def test_api_session_limit_hands_off_the_same_conversation(
     monkeypatch.setattr(
         claude_router.accounts,
         "select_profile",
-        lambda **kwargs: second if kwargs.get("avoid_labels") else first,
+        lambda **kwargs: (second if limited else None)
+        if kwargs.get("depart_from")
+        else (second if kwargs.get("avoid_labels") else first),
     )
     monkeypatch.setattr(
         claude_router.accounts,
         "mark_session_limit",
         lambda email, org_uuid: limited.append((email, org_uuid)),
-    )
-    monkeypatch.setattr(
-        claude_router.accounts,
-        "handoff_target",
-        lambda *_args, **_kwargs: "second" if limited else None,
     )
     monkeypatch.setattr(
         claude_router,
@@ -1053,17 +1050,14 @@ def test_continue_catches_a_limit_written_before_the_session_id_is_known(
     monkeypatch.setattr(
         claude_router.accounts,
         "select_profile",
-        lambda **kwargs: second if kwargs.get("avoid_labels") else first,
+        lambda **kwargs: None
+        if kwargs.get("depart_from")
+        else (second if kwargs.get("avoid_labels") else first),
     )
     monkeypatch.setattr(
         claude_router.accounts,
         "mark_session_limit",
         lambda email, org_uuid: limited.append((email, org_uuid)),
-    )
-    monkeypatch.setattr(
-        claude_router.accounts,
-        "handoff_target",
-        lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(
         claude_router.accounts,
@@ -1322,7 +1316,9 @@ def test_running_supervisor_ignores_advisory_quota_changes(monkeypatch):
     monkeypatch.setattr(
         claude_router.accounts,
         "select_profile",
-        lambda **_kwargs: selected,
+        lambda **kwargs: pytest.fail("quota-board refresh must not reroute an auto-mode live session")
+        if kwargs.get("depart_from")
+        else selected,
     )
     monkeypatch.setattr(
         claude_router.accounts,
@@ -1338,13 +1334,6 @@ def test_running_supervisor_ignores_advisory_quota_changes(monkeypatch):
         claude_router.accounts,
         "load_mode_snapshot",
         lambda: ({"mode": "auto", "label": None}, (1, 1)),
-    )
-    monkeypatch.setattr(
-        claude_router.accounts,
-        "handoff_target",
-        lambda *_args, **_kwargs: pytest.fail(
-            "quota-board refresh must not reroute an auto-mode live session"
-        ),
     )
     monkeypatch.setattr(
         claude_router.accounts,
@@ -1622,11 +1611,6 @@ def test_running_supervisor_retries_an_unavailable_human_route(
         claude_router.accounts,
         "select_profile",
         select_profile,
-    )
-    monkeypatch.setattr(
-        claude_router.accounts,
-        "handoff_target",
-        lambda *_args, **_kwargs: "target",
     )
     monkeypatch.setattr(
         claude_router.accounts,
@@ -3029,6 +3013,9 @@ def test_live_switch_back_to_fable_clears_the_pin(monkeypatch):
 
     def select_profile(**kwargs):
         selections.append(kwargs)
+        # hand off once (first -> second), then settle
+        if kwargs.get("depart_from") is not None:
+            return second if kwargs["depart_from"] == "first" else None
         return second if kwargs.get("avoid_labels") else first
 
     # poll 1 renders Sonnet (pins); poll 2+ renders Fable (clears pin)
@@ -3042,12 +3029,6 @@ def test_live_switch_back_to_fable_clears_the_pin(monkeypatch):
         lambda: ({"mode": "fable", "label": None}, (1, 1)),
     )
     monkeypatch.setattr(claude_router.accounts, "select_profile", select_profile)
-    # hand off once (first -> second), then settle
-    monkeypatch.setattr(
-        claude_router.accounts,
-        "handoff_target",
-        lambda label, *_a, **_k: "second" if label == "first" else None,
-    )
     monkeypatch.setattr(
         claude_router.accounts, "profile_fable_exhausted", lambda _l: False
     )
@@ -3116,11 +3097,6 @@ def test_live_pane_pin_handoffs_only_this_supervisor_and_resumes_session(monkeyp
         claude_router.accounts,
         "select_profile",
         lambda **kwargs: second if kwargs.get("avoid_labels") else first,
-    )
-    monkeypatch.setattr(
-        claude_router.accounts,
-        "handoff_target",
-        lambda *_args, **_kwargs: "second",
     )
     monkeypatch.setattr(
         claude_router.subprocess,
@@ -3332,6 +3308,8 @@ def _fallback_harness(monkeypatch, session_id, mode, ticks):
     polls = []
 
     class Child:
+        pid = 4242
+
         def poll(self):
             polls.append(True)
             return None if len(polls) <= ticks else 0
@@ -3352,12 +3330,14 @@ def _fallback_harness(monkeypatch, session_id, mode, ticks):
         claude_router, "stop_for_handoff", lambda child, *_: handoffs.append(child) or []
     )
     monkeypatch.setattr(
-        claude_router.accounts, "handoff_target", lambda *_a, **_k: None
-    )
-    monkeypatch.setattr(
         claude_router.accounts, "profile_fable_exhausted", lambda _l: False
     )
     _pin_test_harness(monkeypatch, session_id, [])
+    # No account is worth leaving for.
+    select = claude_router.accounts.select_profile
+    monkeypatch.setattr(
+        claude_router.accounts, "select_profile", lambda **kw: None if kw.get("depart_from") else select(**kw)
+    )
     return launches, handoffs, polls
 
 
@@ -3425,11 +3405,11 @@ def test_fallback_model_env_override_reaches_the_flag(monkeypatch):
     ("args", "rendered", "near_wall"),
     [([], "Opus 5", True), (["--model", "fable"], "Fable 5", False)],
 )
-def test_a_handoff_lands_on_the_account_handoff_target_chose(
+def test_a_handoff_lands_on_the_account_the_departing_pick_chose(
     monkeypatch, args, rendered, near_wall
 ):
     # Under a route order the unforced pick can be a max account that buys too little
-    # runway; the move goes to the target or nowhere.
+    # runway; the move goes where the pick for a session leaving its account says.
     session_id = str(uuid.uuid4())
     launches, handoffs, _polls = _fallback_harness(
         monkeypatch, session_id, {"mode": "auto", "label": None}, ticks=3
@@ -3438,14 +3418,9 @@ def test_a_handoff_lands_on_the_account_handoff_target_chose(
     monkeypatch.setattr(
         claude_router.accounts,
         "select_profile",
-        lambda **kw: team if kw.get("force_label") == "team" else (
+        lambda **kw: {"first": team}.get(kw["depart_from"]) if kw.get("depart_from") else (
             SECOND if kw.get("avoid_labels") else FIRST
         ),
-    )
-    monkeypatch.setattr(
-        claude_router.accounts,
-        "handoff_target",
-        lambda label, **_kw: "team" if label == "first" else None,
     )
     monkeypatch.setattr(claude_router.accounts, "profile_near_wall", lambda label: near_wall)
     monkeypatch.setattr(
@@ -3461,6 +3436,57 @@ def test_a_handoff_lands_on_the_account_handoff_target_chose(
         "team",
     ]
     assert len(handoffs) == 1
+
+
+@pytest.mark.parametrize(
+    ("idle_s", "subagent_idle_s", "wanted", "shells", "workflows", "moves"),
+    [
+        (7200, None, True, [], [], True),
+        (7200, 600, True, [], [], False),
+        (7200, None, False, [], [], False),
+        (7200, None, True, [{"pid": 7, "task": "t", "output": "/o"}], [], False),
+        (7200, None, True, [], [{"run_id": "r", "script_path": "/s"}], False),
+    ],
+    ids=["cold", "subagent-warm", "where-it-should-be", "shell-running", "workflow-in-flight"],
+)
+def test_a_session_idle_past_its_cache_moves_quietly_to_where_work_should_go(
+    monkeypatch, tmp_path, idle_s, subagent_idle_s, wanted, shells, workflows, moves
+):
+    session_id = str(uuid.uuid4())
+    launches, handoffs, _polls = _fallback_harness(
+        monkeypatch, session_id, {"mode": "auto", "label": None}, ticks=3
+    )
+    transcript = tmp_path / f"{session_id}.jsonl"
+    transcript.write_text('{"type": "user"}\n')
+    os.utime(transcript, (time.time() - idle_s, time.time() - idle_s))
+    if subagent_idle_s is not None:
+        subagent = tmp_path / session_id / "subagents" / "agent.jsonl"
+        subagent.parent.mkdir(parents=True)
+        subagent.write_text("")
+        os.utime(subagent, (time.time() - subagent_idle_s, time.time() - subagent_idle_s))
+    monkeypatch.setattr(claude_router, "session_transcript_path", lambda _c: transcript)
+    monkeypatch.setattr(
+        claude_router.accounts,
+        "select_profile",
+        lambda **kw: {"first": SECOND}.get(kw["depart_from"]) if kw.get("depart_from") else FIRST,
+    )
+    monkeypatch.setattr(claude_router.accounts, "profile_near_wall", lambda _l: False)
+    monkeypatch.setattr(claude_router.accounts, "rehome_wanted", lambda _l: wanted)
+    monkeypatch.setattr(claude_router.accounts, "handoff_notice_enabled", lambda: True)
+    monkeypatch.setattr(claude_router, "background_shells", lambda _pid: shells)
+    monkeypatch.setattr(claude_router, "in_flight_workflows", lambda _s: workflows)
+    monkeypatch.setattr(claude_router, "handoff_grace_s", lambda: 0.0)
+    monkeypatch.setattr(
+        claude_router, "read_router_state", lambda _p: {"session_id": session_id, "model": "Opus 5"}
+    )
+
+    assert claude_router.run_supervised("/real/claude", []) == 0
+
+    labels = [launch[1]["env"]["ACCOUNTS_ROUTED_LABEL"] for launch in launches]
+    assert labels == (["first", "second"] if moves else ["first"])
+    if moves:
+        # Resumed with no prompt: a notice would be the context rebuild the move otherwise never pays.
+        assert launches[1][0][-2:] == ["--resume", session_id]
 
 
 def test_board_polled_fable_exhaustion_on_the_current_account_keeps_the_child_running(
@@ -3568,11 +3594,6 @@ def test_fable_limit_with_another_fable_account_still_restarts_onto_it(monkeypat
     )
     monkeypatch.setattr(
         claude_router.accounts,
-        "handoff_target",
-        lambda label, *_a, **_k: "second" if label == "first" else None,
-    )
-    monkeypatch.setattr(
-        claude_router.accounts,
         "select_profile",
         lambda **kwargs: SECOND if kwargs.get("avoid_labels") else FIRST,
     )
@@ -3644,6 +3665,8 @@ def _fallen_back_fable_session(monkeypatch, session_id, recovery, mode_snapshot=
 
     def select_profile(**kwargs):
         selections.append((len(polls), kwargs))
+        if kwargs.get("depart_from"):
+            return None
         if not kwargs.get("require_fable"):
             return FIRST
         return FIRST if len(polls) < 2 else recovery
@@ -3744,7 +3767,7 @@ def test_a_fable_limit_and_the_rendered_fallback_in_one_tick_keep_the_child_runn
 
     def select_profile(**kwargs):
         selections.append((len(ticks), kwargs))
-        return FIRST
+        return None if kwargs.get("depart_from") else FIRST
 
     def read_state(_path):
         ticks.append(True)
@@ -4569,12 +4592,12 @@ def _run_router_with_in_flight_workflow(
     return [json.loads(line) for line in log_path.read_text().splitlines()]
 
 
-def _run_paced_router(tmp_path, pattern, *, strict=False, mode="auto"):
+def _run_paced_router(tmp_path):
     """An auto session on `first`, its account's day spent once launched, with a Workflow in
-    flight for 2s; grace 0, so only a paced move's own wait can keep it."""
+    flight for 2s and `second` free to take it."""
     home = _two_account_home(tmp_path)
     (home / ".accounts" / "mode.json").write_text(
-        json.dumps({"version": 2, "mode": mode, "label": "first", "global_generation": 1})
+        json.dumps({"version": 2, "mode": "auto", "label": "first", "global_generation": 1})
     )
     reset = datetime.fromtimestamp(time.time() + 3 * 86400, tz=timezone.utc).isoformat()
     (home / ".claude" / "account-resets.json").write_text(
@@ -4604,11 +4627,10 @@ def _run_paced_router(tmp_path, pattern, *, strict=False, mode="auto"):
             "ACCOUNTS_ROUTER_INTERVAL": "0.2",
             "ACCOUNTS_HANDOFF_GRACE_S": "0",
             "ACCOUNTS_HANDOFF_NOTICE": "1",
-            "ACCOUNTS_STRICT_QUOTA": "1" if strict else "0",
             "STATUSLINE_TZ": "UTC",
             "ROUTER_TEST_LOG": str(log_path),
             "ROUTER_TEST_FINISH_AFTER": "2",
-            "ROUTER_TEST_PACED": pattern,
+            "ROUTER_TEST_PACED": "first",
             "ROUTER_TEST_LINGER": "3",
             "PYTHONPATH": str(REPO / "bin"),
         }
@@ -4626,30 +4648,12 @@ def _run_paced_router(tmp_path, pattern, *, strict=False, mode="auto"):
     return events, process
 
 
-def test_a_paced_session_moves_off_after_its_workflow_finishes_however_long_it_runs(tmp_path):
-    events, _ = _run_paced_router(tmp_path, "first")
+def test_a_session_on_a_paced_account_finishes_where_it_is_once_the_days_share_is_spent(tmp_path):
+    # Moving every running session off at once rebuilt each one's context on the account it
+    # landed on and herded them onto one account; only new work goes elsewhere.
+    events, process = _run_paced_router(tmp_path)
 
-    launches = [e for e in events if e["event"] == "launch"]
-    finished = next(e for e in events if e["event"] == "finished")
-
-    assert [l["label"] for l in launches] == ["first", "second"]
-    assert launches[1]["t"] > finished["t"]
-    assert "today's budget for the paced accounts is spent" in launches[1]["last"]
-
-
-def test_a_strict_paced_session_with_nowhere_to_go_stops_after_its_workflow(tmp_path):
-    events, process = _run_paced_router(tmp_path, "*", strict=True)
-
-    assert [e["event"] for e in events] == ["launch", "finished"]
-    assert process.returncode == 1
-    assert "the paced accounts have spent today's budget" in process.stderr
-
-
-def test_a_session_pinned_to_a_paced_account_stays_on_it_when_the_pool_is_spent(tmp_path):
-    events, process = _run_paced_router(tmp_path, "first", strict=True, mode="set")
-
-    assert [e["event"] for e in events] == ["launch", "finished"]
-    assert process.returncode == 0
+    assert ([e["event"] for e in events], process.returncode) == (["launch", "finished"], 0)
 
 
 def test_a_planned_move_waits_for_the_workflow_in_flight(tmp_path):
@@ -5028,7 +5032,7 @@ PLANNED_MOVE_BRANCHES = {
 def test_a_planned_pick_for_a_removed_directory_leaves_the_lease_alone(
     tmp_path, monkeypatch, branch
 ):
-    args, rendered, mode, pick, target, exhausted, near_wall = PLANNED_MOVE_BRANCHES[branch]
+    args, rendered, mode, pick, _target, exhausted, near_wall = PLANNED_MOVE_BRANCHES[branch]
     session_id = str(uuid.uuid4())
     _stopped, _scopes, polls = _removed_directory_harness(
         monkeypatch, tmp_path, session_id, 3, mode=lambda: mode(polls)
@@ -5044,7 +5048,6 @@ def test_a_planned_pick_for_a_removed_directory_leaves_the_lease_alone(
         "select_profile",
         lambda **kw: picks.append(kw.get("lease_pid")) or pick(polls, kw),
     )
-    monkeypatch.setattr(claude_router.accounts, "handoff_target", lambda *_a, **_kw: target)
     monkeypatch.setattr(claude_router.accounts, "profile_fable_exhausted", lambda _l: exhausted)
     monkeypatch.setattr(claude_router.accounts, "profile_near_wall", lambda _l: near_wall)
 

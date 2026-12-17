@@ -101,7 +101,7 @@
 # ACCOUNTS_HOLD_FOR_RESET=1
 
 # Set 0 on a machine whose sessions should always go to the account with the
-# most headroom, such as a box of unattended sessions: `accounts set <label>`
+# most room per live session, such as a box of unattended sessions: `accounts set <label>`
 # and `accounts pane set` refuse there, and the router and the board ignore any
 # pin already stored, global or per pane, and ACCOUNTS_PIN. On by default.
 # ACCOUNTS_PINS=0
@@ -109,29 +109,42 @@
 # The accounts that take work first, as label patterns, the group routed first
 # leading; an account no pattern matches, or one past its ceilings (80%
 # five-hour, 90% weekly), goes last. A new session or a handoff goes to the first
-# group with an account that can take it, most headroom first within a group; a
-# running session is not moved because an earlier group has room. Unset, routing
-# goes by headroom alone.
+# group with an account that can take it, most room per live session first
+# within a group; a running session is not moved because an earlier group has
+# room. Unset, routing goes by room per live session alone.
 # Andrew, 2026-11-16 3:28pm PST: "max accounts should be burned down first",
 # "before team accounts".
 # ACCOUNTS_ROUTE_ORDER="acme-max*"
 
-# The accounts spent a day's share at a time, as label patterns. Each local day
-# they share one budget, in points of weekly allowance: what each has left,
-# spread evenly to its weekly reset. The pool's alone: one account may burn all
-# of it. While it lasts they take work first, furthest behind its share first;
-# once it is burned they take none until local midnight. The board draws a paced account's
-# name green while it can take work and red once it cannot. Unset, nothing is paced.
-# Andrew, 2026-11-18 2:47pm PST: "we should burn through each of those accounts
-# enough such that we use an squivalent each day".
-# With the budget burned and every other account on the machine walled, they take
-# work again until one of those has room.
+# The accounts paced to run out close to their own weekly reset, as label
+# patterns. Each local day each gets its own share, in points of weekly
+# allowance: what it has left, spread over the hours to its reset by how much
+# work the machine does in them. It takes new work first while it is short of
+# its share and has room for the sessions it holds, and none past its share
+# until local midnight. A session running on it stays while its prompt cache is
+# warm, and moves to where new work goes once idle past the cache's hour. The board draws a paced account's name green while it can take
+# work and red once it cannot. Unset, nothing is paced. With every paced Claude
+# account out and every other account on the machine walled, they take work
+# again until one of those has room.
+# Andrew, 2026-12-17 12:56pm PST: "like i dont want team accounts to have
+# anyutjhing left before the weekly reset".
 # ACCOUNTS_PACED="acme-team-*"
-# How long before its weekly reset a paced account is drained: it brings all it
-# has left to the day's budget, leads the other paced accounts and keeps taking
-# work once the budget is burned, since what it leaves is lost. Default 48; 0
-# turns draining off.
-# ACCOUNTS_PACED_DRAIN_HOURS=48
+# How long before its weekly reset a paced account is drained: its share is all
+# it has left, it leads the other paced accounts and takes work past its share,
+# since what it leaves is lost. Default 24; 0 turns draining off.
+# ACCOUNTS_PACED_DRAIN_HOURS=24
+# How long before its reset a paced account is paced to run out. Default 18.
+# ACCOUNTS_PACED_LEAD_HOURS=18
+# The work in an hour against a weekday daytime hour's 1: a weekend hour, and a
+# night hour, one in ACCOUNTS_PACED_NIGHT_HOURS (local o'clock, may wrap
+# midnight). Defaults measured on one machine's work.
+# ACCOUNTS_PACED_WEEKEND=0.05
+# ACCOUNTS_PACED_NIGHT=0.15
+# ACCOUNTS_PACED_NIGHT_HOURS=2-10
+# Accounts that take work up to 100% of their week instead of stopping at 90%,
+# for one only this machine spends. On a paced account, by its board name
+# (<label>-codex for Codex), it burns that account's whole week unpaced.
+# ACCOUNTS_RUN_TO_WALL="acme-max-1"
 # Which kind of account `accounts lead` names first: codex, claude or auto
 # (default: the paced lead, then Claude, then Codex). The other kind takes work
 # only when the preferred one has no account that can. Set with `accounts prefer`.
