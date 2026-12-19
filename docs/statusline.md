@@ -23,7 +23,7 @@ cp bin/statusline.sh ~/.claude/statusline.sh && chmod +x ~/.claude/statusline.sh
 
 Restart Claude Code. Done.
 
-**Requires:** [`jq`](https://jqlang.github.io/jq/) &middot; Claude Code (logged in) &middot; Optional: [`gh`](https://cli.github.com/) for PR badges
+**Requires:** [`jq`](https://jqlang.github.io/jq/) &middot; Claude Code (logged in)
 
 ### Windows (Git Bash)
 
@@ -40,17 +40,13 @@ Rate limits come straight from Claude Code's status blob (`rate_limits`), so the
 
 ## What you see
 
-`default` renders one labeled row per fact — the sample at the top of the [README](../README.md). Every row below `repo` is conditional on data actually being available:
+`default` renders one labeled row per fact — the sample at the top of the [README](../README.md). Quota and usage rows appear when their data is available.
 
 | Row | Shown when | What it shows |
 |-----|-----------|----------------|
 | `name` | a custom name is set with `/rename` or `claude --name` | The session name; AI-generated titles do not count |
 | `model` | always | Model + effort (`.low`/`.medium`/`.high`/`.xhigh`/`.max`/`.ultracode`; shared snapshot mode writes `· low` and so on) + `⚡fast` when Settings' fast mode is on |
 | `account` | account resolved | The account's email, colored per `LABEL_COLORS`, then `· <label>` (its `ACCOUNT_LABELS` tag or routed label); shared snapshot mode shows the routed label alone |
-| `repo` | always | Primary repository name |
-| `tree` | the checkout is a linked worktree | Worktree name |
-| `branch` | the checkout is in Git | Branch, dirty `*`, and `↑`/`↓` divergence |
-| `pr` | the checkout maps to an open PR | PR number and title for the checked-out branch or detached PR head |
 | `context` | always | Context-window fill — 15-dot sweet-spot bar (blue <30%, green 30–70%, yellow 70–85%, red 85%+) |
 | `session` | 5h rate-limit data available | 5h window used, 15-dot bar + `resets <time>` |
 | `weekly` | 7-day rate-limit data available | 7-day window used, 15-dot bar + `resets <date>` |
@@ -63,7 +59,7 @@ Rate limits come straight from Claude Code's status blob (`rate_limits`), so the
 | `stack` | `SHOW_BACKENDS_ROW=1` | Live snapshot across Claude/Codex/remote agents (`bin/live-state.py`) |
 | per-account rows | `SHOW_ACCOUNT_RESETS=1` | One row per tracked account: 5h%, reset, week%, fable%, reset, work-unit cap |
 
-PR badge states: `[draft]`, `[PR✗]` checks failing, `[PR△]` changes requested, `[PR✓]` approved, `[PR⋯]` checks pending, `[PR]` open with no strong signal either way.
+Named lanes show their owned pull requests on the `lane` row in shared snapshot mode.
 
 ### Token tracking
 
@@ -89,7 +85,7 @@ Claude Code's `statusLine.refreshInterval` controls renderer cadence. A 60-secon
 
 ### Terminal tab titles
 
-The script sets the terminal tab title (via ANSI escape) to `repo-name` on main/master, or `repo-name (branch)` on feature branches. Useful in Zed, iTerm2, and other terminals to tell sessions apart at a glance.
+The terminal tab title uses the workspace directory name, prefixed by the recent session topic when available.
 
 ### Automatic account detection
 
@@ -105,11 +101,11 @@ Claude Code pipes a JSON status blob into the script via stdin on every tool cal
 2. **Detects** credential changes and validates changed profile identity before any account-tagged ledger write
 3. **Resolves** the account label from the OAuth profile cache and updates the daily cost/token ledgers in `~/.claude/`
 4. **Scans** subagent JSONL files for the current session (cached 30s) and reads `token-scan-summary.json` (fallback: `token-scan-cache.json`) for the work/personal token split — kicks off a background `scan-tokens.py` rescan when that cache is stale (>180s)
-5. **Builds** the git/PR segment (branch, dirty, ahead/behind, `gh pr view` cached 90s) and the effort/fast-mode/focus badges
+5. **Builds** the effort, fast-mode and focus badges
 6. **Reads** the 5h and 7d windows from the status blob's `rate_limits` when Claude Code sends them, and **refreshes** rate limits and profile from Anthropic's OAuth API in the background (usage cached 60s, or 5min when stdin carries the windows; profile cached 5min). A failed usage poll (e.g. HTTP 429) backs off for 5min instead of re-polling every render
 7. **Interpolates** polled usage between polls — tracks velocity across consecutive API responses for smooth fractional percentages (stdin values are already current and are shown as-is)
 8. **Builds** the budget row (if `DAILY_BUDGET` is set) and the optional multi-account reset board (if `SHOW_ACCOUNT_RESETS=1`)
-9. **Sets** terminal tab title to repo + branch
+9. **Sets** the terminal tab title from the workspace directory and recent topic
 10. **Renders** in your chosen format, falling back to `narrow` under `NARROW_THRESHOLD` columns
 
 ### Architecture
@@ -127,7 +123,7 @@ Claude Code                    statusline.sh
     │                              ├─► read token-scan-summary.json (fallback: token-scan-cache.json)
     │                              ├─► background: fetch /api/oauth/usage (cached 60s)
     │                              ├─► background: refresh /api/oauth/profile (cached 5min)
-    │                              ├─► set terminal tab title (\033]0;repo (branch)\007)
+    │                              ├─► set terminal tab title
     │                              │
     │  stdout ANSI ◄──────────────├─► render (default|compact|narrow|sigil|sparkline|rprompt|iterm2)
     │                              │
@@ -140,8 +136,6 @@ Claude Code                    statusline.sh
 |---------|-----------------|
 | Network latency | Background refreshes; a changed credential can block up to 2s for identity validation |
 | Concurrent sessions | Lock file with stale-PID detection (auto-cleanup at 30s) |
-| Git dirty check | `git diff-index --quiet HEAD` (faster than `git status`) |
-| PR status | Repository-scoped `gh` lookup cached 90s, background-refreshed |
 | Ledger writes | Atomic (mktemp + mv) |
 | Account switch | OAuth token hash + credential mtime tracking, synchronous identity validation before ledger writes |
 | Subagent scan | File-based cache with 30s TTL, scoped to current session |
@@ -177,8 +171,6 @@ Claude Code                    statusline.sh
 | `/tmp/claude/statusline-{usage,profile}-cache.json` | Current-profile aliases for companion apps | Updated each render |
 | `/tmp/claude/statusline-subagent-<sid>.txt` | Subagent token cache per session | 30s TTL |
 | `/tmp/claude/ctx-history-<sid>.txt` | Context-fill samples, for the fill-ETA calc | Rolling |
-| `/tmp/claude/statusline-pr-<repo-ref-key>.json` | PR status cache | 90s TTL |
-| `/tmp/claude/statusline-pr-<repo-ref-key>.json.lock` | PR refresh lock | Persistent file, transient lock |
 | `/tmp/claude/statusline-raw.json` | Raw status blob, for macOS apps | Updated each legacy render; not used in shared snapshot mode |
 | `/tmp/claude/statusline-refresh-<profile>.lock` | Account-keyed background refresh lock | Transient |
 | `/tmp/claude/statusline-usage-backoff-<profile>` | Set by a failed usage poll; suppresses re-polling | 5min; cleared by a good poll or a credential change |

@@ -67,7 +67,7 @@ fi
 CODEX_ARGS+=("$@")
 
 if [[ "$NATIVE_MODE" == "1" ]]; then
-    NATIVE_STATUS_LINE='["model-with-reasoning","project-name","git-branch","context-used","weekly-limit","used-tokens","permissions","approval-mode","task-progress"]'
+    NATIVE_STATUS_LINE='["model-with-reasoning","context-used","weekly-limit","used-tokens","permissions","approval-mode","task-progress"]'
     exec "$CODEX_BIN" \
         --no-alt-screen \
         -c "tui.status_line=$NATIVE_STATUS_LINE" \

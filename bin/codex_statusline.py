@@ -9,7 +9,6 @@ import base64
 import codecs
 from collections.abc import Callable
 from contextlib import closing, contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -153,8 +152,6 @@ class GitInfo:
     repo: str
     display_branch: str
     root: str
-    branch_name: str
-    head: str
     worktree: str = ""
 
 
@@ -2859,9 +2856,6 @@ def display_model(model: str) -> str:
 
 
 GIT_INFO_TTL_SECONDS = 5
-PR_CACHE_TTL_SECONDS = 90
-PR_CACHE_DIR = Path(os.environ.get("CODEX_STATUSLINE_PR_CACHE_DIR", "/tmp/claude"))
-PR_REFRESH_PROCESSES: list[subprocess.Popen[Any]] = []
 
 
 def shell_tool_inputs(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3001,7 +2995,7 @@ def git_info(cwd: str, fallback_branch: str, bucket: int) -> GitInfo:
             timeout=0.4,
         ).strip().splitlines()
     except (subprocess.SubprocessError, OSError, ValueError):
-        return GitInfo(Path(path).name or "unknown", fallback_branch or "-", "", "", "")
+        return GitInfo(Path(path).name or "unknown", fallback_branch or "-", "")
 
     common = Path(common_dir)
     repo = common.parent.name if common.name == ".git" else Path(root).name
@@ -3038,166 +3032,8 @@ def git_info(cwd: str, fallback_branch: str, bucket: int) -> GitInfo:
         repo,
         f"{display_branch}{'*' if dirty else ''}",
         root,
-        branch_name,
-        head,
         Path(root).name if common.name == ".git" and Path(root) != common.parent else "",
     )
-
-
-def query_pull_request(repo_root: str, branch: str, head: str) -> dict[str, Any] | None:
-    if branch in {"main", "master"}:
-        return None
-    fields = "number,title,url,state"
-    try:
-        if branch:
-            payload = subprocess.check_output(
-                ["gh", "pr", "view", branch, "--json", fields],
-                cwd=repo_root,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=5,
-            )
-        elif head:
-            repo = subprocess.check_output(
-                ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-                cwd=repo_root,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=5,
-            ).strip()
-            number = subprocess.check_output(
-                [
-                    "gh",
-                    "api",
-                    f"repos/{repo}/commits/{head}/pulls",
-                    "--jq",
-                    f'map(select(.state == "open" and .head.sha == "{head}")) | first | .number // empty',
-                ],
-                cwd=repo_root,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=5,
-            ).strip()
-            if not number:
-                return None
-            payload = subprocess.check_output(
-                ["gh", "pr", "view", number, "--json", fields],
-                cwd=repo_root,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=5,
-            )
-        else:
-            return None
-        data = json.loads(payload)
-    except (json.JSONDecodeError, OSError, subprocess.SubprocessError):
-        return None
-    if data.get("state") != "OPEN" or not data.get("number"):
-        return None
-    return {
-        "number": int(data["number"]),
-        "title": re.sub(r"[\x00-\x1f\x7f]", " ", str(data.get("title") or "")).strip(),
-        "url": str(data.get("url") or ""),
-    }
-
-
-def pr_cache_path(repo_root: str, branch: str, head: str) -> Path:
-    ref = branch or head
-    digest = hashlib.sha256(f"{repo_root}\0{ref}".encode()).hexdigest()[:16]
-    return PR_CACHE_DIR / f"statusline-pr-{digest}.json"
-
-
-def read_pr_cache(cache_file: Path) -> dict[str, Any] | None:
-    data = read_json(cache_file)
-    if not data.get("number"):
-        return None
-    return data
-
-
-def write_pr_cache(cache_file: Path, pull_request: dict[str, Any] | None) -> None:
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    temporary = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.tmp")
-    try:
-        temporary.write_text(json.dumps(pull_request or {}, ensure_ascii=False) + "\n")
-        os.replace(temporary, cache_file)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def refresh_pr_cache(
-    cache_file: Path,
-    repo_root: str,
-    branch: str,
-    head: str,
-    lock_fd: int,
-) -> None:
-    try:
-        write_pr_cache(cache_file, query_pull_request(repo_root, branch, head))
-    finally:
-        if lock_fd >= 0:
-            os.close(lock_fd)
-
-
-def reap_pr_cache_refreshes() -> None:
-    PR_REFRESH_PROCESSES[:] = [
-        process for process in PR_REFRESH_PROCESSES if process.poll() is None
-    ]
-
-
-def start_pr_cache_refresh(cache_file: Path, repo_root: str, branch: str, head: str) -> None:
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = Path(f"{cache_file}.lock")
-    try:
-        descriptor = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        return
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(descriptor)
-        return
-    try:
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                "--refresh-pr-cache",
-                "--pr-cache-file",
-                str(cache_file),
-                "--pr-repo-root",
-                repo_root,
-                "--pr-branch",
-                branch,
-                "--pr-head",
-                head,
-                "--pr-lock-fd",
-                str(descriptor),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            pass_fds=(descriptor,),
-            start_new_session=True,
-        )
-    except OSError:
-        os.close(descriptor)
-        return
-    os.close(descriptor)
-    PR_REFRESH_PROCESSES.append(process)
-
-
-def pull_request_info(repo_root: str, branch: str, head: str) -> dict[str, Any] | None:
-    reap_pr_cache_refreshes()
-    if not repo_root or not (branch or head) or branch in {"main", "master"}:
-        return None
-    cache_file = pr_cache_path(repo_root, branch, head)
-    try:
-        stale = time.time() - cache_file.stat().st_mtime >= PR_CACHE_TTL_SECONDS
-    except OSError:
-        stale = True
-    if stale:
-        start_pr_cache_refresh(cache_file, repo_root, branch, head)
-    return read_pr_cache(cache_file)
 
 
 def color_for_pct(pct: float, p: Palette) -> str:
@@ -3737,8 +3573,7 @@ def snapshot_for_thread(
     cwd: str,
     now: datetime,
     *,
-    prefer_thread_cwd: bool = False,
-    include_pull_request: bool = True,
+    include_checkout: bool = False,
     active_window_seconds: int = 900,
 ) -> dict[str, Any]:
     model = thread.model or str(codex_config.get("model", ""))
@@ -3746,13 +3581,9 @@ def snapshot_for_thread(
     activity = rollout_activity(thread, now, active_window_seconds)
     usage = usage_from_rollout(thread)
     tokens.session = usage.session_total
-    repo_cwd = thread.cwd if prefer_thread_cwd else (cwd if paths_related(cwd, thread.cwd) else thread.cwd)
-    git_bucket = int(now.timestamp() // GIT_INFO_TTL_SECONDS)
-    repo_cwd = working_directory(thread, repo_cwd, git_bucket)
-    git = git_info(repo_cwd, thread.git_branch, git_bucket)
     window = usage.context_window or context_window(model)
 
-    return {
+    data = {
         "thread_id": thread.id,
         "title": thread.title,
         "model": model,
@@ -3760,15 +3591,7 @@ def snapshot_for_thread(
         "reasoning_effort": effort,
         "context_window": window,
         "account": account_label(thread.id),
-        "repo": git.repo,
-        "tree": git.worktree,
-        "branch": git.display_branch,
-        "pull_request": (
-            pull_request_info(git.root, git.branch_name, git.head)
-            if include_pull_request
-            else None
-        ),
-        "cwd": repo_cwd,
+        "cwd": cwd if paths_related(cwd, thread.cwd) else thread.cwd,
         "created_at": thread.created_at,
         "updated_at": thread.updated_at,
         "session_age_seconds": int(now.timestamp()) - thread.created_at,
@@ -3781,6 +3604,13 @@ def snapshot_for_thread(
         "agent": agent_label(thread),
         "is_subagent": is_subagent_thread(thread),
     }
+
+    if include_checkout:
+        git_bucket = int(now.timestamp() // GIT_INFO_TTL_SECONDS)
+        checkout = working_directory(thread, thread.cwd, git_bucket)
+        git = git_info(checkout, thread.git_branch, git_bucket)
+        data.update(cwd=checkout, repo=git.repo, tree=git.worktree, branch=git.display_branch)
+    return data
 
 
 def descendant_activity_summary(
@@ -3904,8 +3734,7 @@ def all_sessions_snapshot(args: argparse.Namespace) -> dict[str, Any]:
                         codex_config,
                         cwd,
                         now,
-                        prefer_thread_cwd=True,
-                        include_pull_request=False,
+                        include_checkout=True,
                         active_window_seconds=args.active_window,
                     )
                 )
@@ -3943,15 +3772,7 @@ def render_default(data: dict[str, Any], width: int, p: Palette) -> str:
         "─" * min(width, 120),
         f"        model   {' '.join(model_bits)}",
         f"        account {data['account']}",
-        f"        repo    {data['repo']} ({data['branch']})",
     ]
-    pull_request = data.get("pull_request")
-    if pull_request:
-        value = short_text(
-            f"#{pull_request['number']} {pull_request['title']}",
-            max(1, width - 16),
-        )
-        lines.append(f"        pr      {value}")
 
     if usage["context_window"] > 0:
         lines.append(render_goal_row("context", usage["context_used"], usage["context_window"], DEFAULT_BAR_WIDTH, p))
@@ -3991,7 +3812,7 @@ def render_sigil(data: dict[str, Any], p: Palette) -> str:
     if usage["context_window"] > 0:
         context = f"{format_tokens(usage['context_used'])}/{format_tokens(usage['context_window'])}"
     return (
-        f"◈ {data['model_display']}{effort} · {data['repo']} ({data['branch']}) · "
+        f"◈ {data['model_display']}{effort} · "
         f"{bar} {format_pct(pct)} {short_limit_label} · context {context} · session {format_tokens(usage['session_total'])} · "
         f"tools {activity['active_tools']}"
     )
@@ -4039,11 +3860,7 @@ def render_footer(data: dict[str, Any], width: int, p: Palette, max_rows: int | 
     lines = [
         row("model", f"{data['model_display']}{effort}", model_style),
         row("account", account_label_text, solid(p.orange)),
-        row("repo", data["repo"], solid(p.cyan)),
     ]
-    if data.get("tree"):
-        lines.append(row("tree", f"⌥ {data['tree']}", solid(p.magenta)))
-    lines.append(row("branch", data["branch"], solid(p.orange if "*" in data["branch"] else p.green)))
     if usage["context_window"] > 0:
         pct = min(100.0, max(0.0, usage["context_used"] * 100.0 / usage["context_window"]))
         color = p.red if pct >= 85 else p.yellow if pct > 70 else p.green if pct >= 30 else p.blue
@@ -4533,12 +4350,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--show-inactive", action="store_true", help="show completed/stale sessions in --top")
     parser.add_argument("--include-agents", action="store_true", help="include subagent sessions in --top")
     parser.add_argument("--sort", choices=("active", "context", "tokens", "idle"), default="active", help="sort mode for --top")
-    parser.add_argument("--refresh-pr-cache", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--pr-cache-file", default="", help=argparse.SUPPRESS)
-    parser.add_argument("--pr-repo-root", default="", help=argparse.SUPPRESS)
-    parser.add_argument("--pr-branch", default="", help=argparse.SUPPRESS)
-    parser.add_argument("--pr-head", default="", help=argparse.SUPPRESS)
-    parser.add_argument("--pr-lock-fd", type=int, default=-1, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if (
         not args.thread_id
@@ -4554,15 +4365,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
-    if args.refresh_pr_cache:
-        refresh_pr_cache(
-            Path(args.pr_cache_file),
-            args.pr_repo_root,
-            args.pr_branch,
-            args.pr_head,
-            args.pr_lock_fd,
-        )
-        return 0
     color_enabled = not args.no_color and not os.environ.get("NO_COLOR")
     if args.watch > 0:
         return watch(args, Palette(color_enabled))

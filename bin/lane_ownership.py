@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 VERSION = 1
-# The status line's PR cache keeps a read this long; the poll reads no more often.
+# Minimum interval between refreshes of owned PR states.
 REFRESH_INTERVAL_S = 90
 GH_TIMEOUT_S = 30
 KINDS = ("prs", "tickets", "photon")

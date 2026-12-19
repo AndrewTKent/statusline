@@ -31,7 +31,7 @@ CHALLENGE_LABEL="goal"
 export WORK_PATHS PERSONAL_PATHS WORK_KEYWORDS PERSONAL_KEYWORDS
 export EMAIL_PAYER_MAP CHALLENGE_START BOUNTY_TARGET_TOKENS
 export BOUNTY_LOOKBACK_DAYS BOUNTY_SESSION_GAP_MIN
-export BRANCH_PREFIX_STRIP MAX_BRANCH LABEL_COLORS
+export LABEL_COLORS
 export AGENT_SESSIONS_PATH                # live-state.py runs as a subprocess
 
 FOCUS_FILE="$HOME/.claude/focus"
@@ -192,6 +192,17 @@ emit_terminal_title() {
     printf '\033]%s;%s\007' "$selector" "$title"
 }
 
+render_terminal_tab_title() {
+    local workspace="${CWD//\\//}" topic
+    while [[ "$workspace" == */ ]]; do
+        workspace="${workspace%/}"
+    done
+    workspace="${workspace##*/}"
+    topic=$(session_topic "$SESSION_ID" "$CWD")
+    [ -n "$topic" ] && workspace="$topic${workspace:+ — $workspace}"
+    emit_terminal_title 0 "$workspace"
+}
+
 # Name set with `/rename` or `claude --name`. session_name in the status blob
 # also carries the AI-generated title, so read only the transcript's own
 # custom-title entries; the last one wins. They only append, so a render reads
@@ -339,64 +350,6 @@ lane_status_color() {
         open) LANE_COLOR="$cyan" ;;
         *) LANE_COLOR="$dim" ;;
     esac
-}
-
-recent_session_checkout() {
-    local sid="$1" cwd="$2"
-    [ -z "$sid" ] || [ -z "$cwd" ] && return
-    local launch_root project_dir session_file cache cached
-    launch_root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)
-    [ -n "$launch_root" ] || return
-    project_dir=$(printf '%s' "$cwd" | tr '/' '-')
-    session_file="$HOME/.claude/projects/${project_dir}/${sid}.jsonl"
-    [ -f "$session_file" ] || return
-    cache="/tmp/claude/statusline-checkout-${sid}.txt"
-    if [ -f "$cache" ] && [ "$cache" -nt "$session_file" ]; then
-        cached=$(<"$cache")
-        if [ -d "$cached" ] && git -C "$cached" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-            printf '%s\n' "$cached"
-        fi
-        return
-    fi
-
-    local activity selected="$launch_root" selected_line=0 worktree_line candidate candidate_alias line
-    local matched=0
-    activity=$(tail -n 300 "$session_file" 2>/dev/null | jq -r '
-        select(.type == "assistant")
-        | .message.content[]?
-        | select(.type == "tool_use")
-        | [.input.command?, .input.cwd?, .input.workdir?, .input.file_path?, .input.path?, .input.args?]
-        | .. | strings
-    ' 2>/dev/null)
-    while IFS= read -r worktree_line; do
-        case "$worktree_line" in
-            'worktree '*) candidate="${worktree_line#worktree }" ;;
-            *) continue ;;
-        esac
-        candidate_alias="$candidate"
-        [[ "$candidate_alias" == /private/* ]] && candidate_alias="${candidate_alias#/private}"
-        line=$(awk -v needle="$candidate" -v alias="$candidate_alias" '
-            index($0, needle) || index($0, alias) { found = NR }
-            END { if (found) print found }
-        ' <<< "$activity")
-        if [ -n "$line" ] && [ "$candidate" != "$launch_root" ]; then
-            matched=$((matched + 1))
-        fi
-        if [ -n "$line" ] && [ "$line" -ge "$selected_line" ] 2>/dev/null; then
-            selected="$candidate"
-            selected_line="$line"
-        fi
-    done < <(git -C "$launch_root" worktree list --porcelain 2>/dev/null)
-    # Several worktrees in one session's recent work means it is bound to none of them, and
-    # naming the last one touched claims a checkout the session does not have.
-    [ "$matched" -gt 1 ] && selected="$launch_root"
-
-    mkdir -p "${cache%/*}" 2>/dev/null
-    local cache_tmp="${cache}.tmp.$$"
-    printf '%s\n' "$selected" > "$cache_tmp" 2>/dev/null &&
-        chmod 600 "$cache_tmp" 2>/dev/null &&
-        mv "$cache_tmp" "$cache" 2>/dev/null
-    printf '%s\n' "$selected"
 }
 
 #   PCT        integer 0..100
@@ -1473,87 +1426,6 @@ render_shared_account_snapshot() {
     fi
     [ "$snapshot_has_error" = "true" ] && account_suffix+=" · snapshot error"
 
-    local repo_cwd dir_name branch="" branch_name="" dirty="" repo_text="" tree_text="" branch_text=""
-    local git_line git_state="" git_root=""
-    local git_dir="" git_common="" git_dir_real="" git_common_real="" is_worktree=false upstream="" counts="" ahead=0 behind=0
-    local primary_name="" worktree_name="" pr_ref=""
-    repo_cwd=$(recent_session_checkout "$SESSION_ID" "$CWD")
-    [ -n "$repo_cwd" ] || repo_cwd="$CWD"
-    SHARED_REPO_CWD="$repo_cwd"
-    dir_name="${repo_cwd##*/}"
-    if [ -d "$repo_cwd" ]; then
-        git_root=$(git -C "$repo_cwd" rev-parse --show-toplevel 2>/dev/null)
-        git_state=$(git --no-optional-locks -C "$repo_cwd" status --porcelain=v2 --branch --untracked-files=no 2>/dev/null || true)
-        while IFS= read -r git_line; do
-            case "$git_line" in
-                '# branch.head '*) branch="${git_line#\# branch.head }" ;;
-                '# branch.oid '*) [ "$branch" = "(detached)" ] && branch="${git_line#\# branch.oid }" && branch="${branch:0:8}" ;;
-                '# '*) ;;
-                ?*) dirty="*" ;;
-            esac
-        done <<< "$git_state"
-        branch_name="$branch"
-        git_dir=$(git -C "$repo_cwd" rev-parse --git-dir 2>/dev/null)
-        git_common=$(git -C "$repo_cwd" rev-parse --git-common-dir 2>/dev/null)
-        if [ -n "$git_dir" ] && [ -n "$git_common" ]; then
-            git_dir_real=$(cd "$repo_cwd" && cd "$git_dir" 2>/dev/null && pwd)
-            git_common_real=$(cd "$repo_cwd" && cd "$git_common" 2>/dev/null && pwd)
-            [ "$git_dir_real" != "$git_common_real" ] && is_worktree=true
-        fi
-        if [ -n "$branch_name" ] && [ "$branch_name" != "(detached)" ]; then
-            upstream=$(git -C "$repo_cwd" rev-parse --abbrev-ref "${branch_name}@{upstream}" 2>/dev/null)
-            if [ -n "$upstream" ]; then
-                counts=$(git -C "$repo_cwd" rev-list --left-right --count HEAD..."$upstream" 2>/dev/null)
-                ahead="${counts%%[[:space:]]*}"
-                behind="${counts##*[[:space:]]}"
-            fi
-        fi
-    fi
-    if [ -n "${BRANCH_PREFIX_STRIP:-}" ]; then
-        branch="${branch#"$BRANCH_PREFIX_STRIP"}"
-    fi
-    local max_branch="${MAX_BRANCH:-24}"
-    [ "${#branch}" -gt "$max_branch" ] && branch="${branch:0:$(( max_branch - 1 ))}…"
-    if [ -n "$git_root" ]; then
-        dir_name="${git_root##*/}"
-    fi
-    if $is_worktree; then
-        worktree_name="${git_root##*/}"
-        primary_name="${git_common_real%/.git}"
-        primary_name="${primary_name##*/}"
-        repo_text="${primary_name:-$dir_name}"
-        tree_text="⌥ ${worktree_name}"
-    elif [ -n "$git_root" ]; then
-        repo_text="${dir_name}"
-    else
-        repo_text="${dir_name}"
-    fi
-    branch_text="$branch"
-    [ -n "$dirty" ] && branch_text+=" *"
-    local divergence=""
-    [ "${ahead:-0}" -gt 0 ] 2>/dev/null && divergence="↑${ahead}"
-    if [ "${behind:-0}" -gt 0 ] 2>/dev/null; then
-        [ -n "$divergence" ] && divergence+=" "
-        divergence+="↓${behind}"
-    fi
-    [ -n "$divergence" ] && branch_text+=" · ${divergence}"
-    local pr_number="" pr_title=""
-    pr_ref="${branch_name:-$branch}"
-    if [ -n "$git_root" ] && [ -n "$pr_ref" ]; then
-        local pr_cache_key pr_cache_file
-        pr_cache_key=$(printf '%s\0%s' "$git_root" "$pr_ref" | cksum)
-        pr_cache_key="${pr_cache_key%% *}"
-        pr_cache_file="/tmp/claude/statusline-pr-${pr_cache_key}.json"
-        if [ -r "$pr_cache_file" ]; then
-            eval "$(jq -r '
-                if .state == "OPEN" then
-                    "pr_number=" + ((.number // "") | tostring | @sh),
-                    "pr_title=" + ((.title // "" | gsub("[\u0000-\u001f\u007f]"; " ")) | @sh)
-                else empty end
-            ' "$pr_cache_file" 2>/dev/null)"
-        fi
-    fi
-
     local context_int session_tokens context_bar
     printf -v context_int '%.0f' "${CONTEXT_PCT:-0}"
     context_bar=$(build_context_bar "$context_int" 15)
@@ -1561,11 +1433,7 @@ render_shared_account_snapshot() {
 
     local format="${STATUSLINE_FORMAT:-${FORMAT:-default}}"
     if [ "$format" = "sigil" ] || [ "$format" = "rprompt" ] || [ "$format" = "sparkline" ] || [ "$format" = "iterm2" ]; then
-        local compact_repo="$repo_text"
-        [ -n "$tree_text" ] && compact_repo+=" › ${tree_text}"
-        [ -n "$branch_text" ] && compact_repo+=" · ${branch_text}"
-        [ -n "$pr_number" ] && compact_repo+=" · #${pr_number}"
-        printf "%b" "${blue}◈${reset} ${blue}${MODEL}${reset}${EFFORT} ${dim}·${reset} ${CTX_COLOR:-$green}${context_int}%${reset} ${dim}·${reset} ${cyan}${compact_repo}${reset}"
+        printf "%b" "${blue}◈${reset} ${blue}${MODEL}${reset}${EFFORT} ${dim}·${reset} ${CTX_COLOR:-$green}${context_int}%${reset}"
         [ -n "$five_pct" ] && printf "%b" " ${dim}·${reset} $(color_for_pct "${five_pct%.*}")${five_pct}%${reset}"
         return
     fi
@@ -1585,10 +1453,6 @@ render_shared_account_snapshot() {
     fi
     _shared_emit "${white}%-7s${reset} %b" "model" "${blue}${MODEL}${reset}${EFFORT}${unsup_badge}"
     _shared_emit "${white}%-7s${reset} %b" "account" "${orange}${current_label}${reset}${dim}${account_suffix}${reset}"
-    _shared_emit "${white}%-7s${reset} %b" "repo" "${cyan}${repo_text}${reset}"
-    [ -n "$tree_text" ] && _shared_emit "${white}%-7s${reset} %b" "tree" "${magenta}${tree_text}${reset}"
-    [ -n "$branch_text" ] && _shared_emit "${white}%-7s${reset} %b" "branch" "${green}${branch_text}${reset}"
-    [ -n "$pr_number" ] && _shared_emit "${white}%-7s${reset} ${cyan}#%s${reset} %s" "pr" "$pr_number" "$pr_title"
     _shared_emit "${white}%-7s${reset} %b" "context" "${context_bar} $(color_for_context "$context_int")${CONTEXT_PCT:-0}%${reset}"
 
     local pct_int pct_bar pct_color reset_text stale_text session_display="$session_tokens"
@@ -1639,12 +1503,11 @@ render_shared_account_snapshot() {
     lifetime_display=$(_shared_usage_fmt "${lifetime_tokens:-0}")
     _shared_emit "${white}%-7s${reset} %b" "usage" "${dim}today${reset} ${cyan}${today_display}${reset} ${dim}· session${reset} ${magenta}${session_display_fmt}${reset} ${dim}· lifetime${reset} ${green}${lifetime_display}${reset}"
 
-    # A lane's PRs, whatever branch its checkout is on: the laptop lanes all sit on main.
     SESSION_LANE=$(session_lane "$TRANSCRIPT_PATH" "$SESSION_ID")
     LANE_CLAIMS=$(lane_claims)
     if [ -n "$SESSION_LANE" ]; then
         local lane_repo="" lane_width="${MAX_COLS:-0}" lane_line
-        [ -n "$git_root" ] && lane_repo=$(git -C "$git_root" remote get-url origin 2>/dev/null |
+        [ -n "$CWD" ] && lane_repo=$(git -C "$CWD" remote get-url origin 2>/dev/null |
             sed -E 's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##' | tr '[:upper:]' '[:lower:]')
         case "$lane_width" in ''|*[!0-9]*|0) lane_width="${COLUMNS:-0}" ;; esac
         case "$lane_width" in ''|*[!0-9]*|0) lane_width=83 ;; esac
@@ -1772,6 +1635,11 @@ render_shared_account_snapshot() {
     emit_stable_height "$centered" "$(stable_height_key "$format")"
 }
 
+if [ "${STATUSLINE_FORMAT:-${FORMAT:-default}}" = "iterm2" ] && [ -n "$ITERM_SESSION_ID" ]; then
+    # Clear the retired value in iTerm2 sessions that already received it.
+    printf '\033]1337;SetUserVar=claude_git=\007'
+fi
+
 if [ "${SHARED_ACCOUNT_SNAPSHOT:-0}" = "1" ]; then
     render_shared_account_snapshot
     if [[ "${ACCOUNTS_ROUTER_STATE:-}" == /tmp/claude/account-router-*.json ]] &&
@@ -1792,17 +1660,7 @@ if [ "${SHARED_ACCOUNT_SNAPSHOT:-0}" = "1" ]; then
             chmod 600 "$_router_state_tmp" 2>/dev/null &&
             mv "$_router_state_tmp" "$ACCOUNTS_ROUTER_STATE" 2>/dev/null
     fi
-    _shared_repo_cwd="${SHARED_REPO_CWD:-$CWD}"
-    _shared_root=$(git -C "$_shared_repo_cwd" rev-parse --show-toplevel 2>/dev/null)
-    _shared_tab_title="${_shared_root##*/}"
-    [ -z "$_shared_tab_title" ] && _shared_tab_title="${_shared_repo_cwd##*/}"
-    _shared_branch=$(git --no-optional-locks -C "$_shared_repo_cwd" symbolic-ref --short -q HEAD 2>/dev/null)
-    if [ -n "$_shared_branch" ] && [ "$_shared_branch" != "main" ] && [ "$_shared_branch" != "master" ]; then
-        _shared_tab_title+=" (${_shared_branch:0:24})"
-    fi
-    _shared_topic=$(session_topic "$SESSION_ID" "$CWD")
-    [ -n "$_shared_topic" ] && _shared_tab_title="${_shared_topic} — ${_shared_tab_title}"
-    emit_terminal_title 0 "$_shared_tab_title"
+    render_terminal_tab_title
     exit 0
 fi
 
@@ -2158,251 +2016,6 @@ fi
 FOCUS=""
 [ -f "$FOCUS_FILE" ] && FOCUS=" ${red}[FOCUS]${reset}"
 
-# ── Git info ────────────────────────────────────────────
-GIT_INFO=""
-same_repository_checkout_root() {
-    local dir="$1" common="$2" candidate_common root
-    [ -d "$dir" ] || return 1
-    candidate_common=$(git -C "$dir" rev-parse --git-common-dir 2>/dev/null) || return 1
-    candidate_common=$(cd "$dir" && cd "$candidate_common" 2>/dev/null && pwd -P) || return 1
-    [ "$candidate_common" = "$common" ] || return 1
-    root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || return 1
-    cd "$root" 2>/dev/null && pwd -P
-}
-
-executed_checkout_candidates() {
-    awk '
-        function push_token() {
-            if (token != "") {
-                tokens[++token_count] = token
-                token = ""
-            }
-        }
-        function emit_command(    path, position, key) {
-            push_token()
-            if (tokens[1] == "cd") {
-                position = tokens[2] == "--" ? 3 : 2
-                path = tokens[position]
-            } else if (tokens[1] == "git" && tokens[2] == "-C") {
-                path = tokens[3]
-            }
-            if (substr(path, 1, 1) == "/") print path
-            for (key in tokens) delete tokens[key]
-            token_count = 0
-            token = ""
-        }
-        {
-            quote = ""
-            escaped = 0
-            for (cursor = 1; cursor <= length($0); cursor++) {
-                char = substr($0, cursor, 1)
-                if (escaped) {
-                    token = token char
-                    escaped = 0
-                } else if (quote == "\047") {
-                    if (char == "\047") quote = ""
-                    else token = token char
-                } else if (quote == "\"") {
-                    if (char == "\\") escaped = 1
-                    else if (char == "\"") quote = ""
-                    else token = token char
-                } else if (char == "\\") {
-                    escaped = 1
-                } else if (char == "\047" || char == "\"") {
-                    quote = char
-                } else if (char ~ /[ \t\r]/) {
-                    push_token()
-                } else if (char == ";" || char == "|" || char == "&") {
-                    emit_command()
-                } else {
-                    token = token char
-                }
-            }
-            emit_command()
-        }
-    '
-}
-
-# Claude does not update current_dir after a session starts operating in a linked worktree.
-infer_working_dir() {
-    local sid="$1" cwd="$2"
-    [ -z "$sid" ] || [ -z "$cwd" ] && return
-    local project_dir session_file cache common candidate cached resolved
-    project_dir=$(echo "$cwd" | tr '/' '-')
-    session_file="$HOME/.claude/projects/${project_dir}/${sid}.jsonl"
-    [ -f "$session_file" ] || return
-    cache="/tmp/claude/statusline-workdir-${sid}.txt"
-    common=$(git -C "$cwd" rev-parse --git-common-dir 2>/dev/null)
-    [ -n "$common" ] || return
-    common=$(cd "$cwd" && cd "$common" 2>/dev/null && pwd -P)
-    if [ -f "$cache" ] && [ "$cache" -nt "$session_file" ]; then
-        cached=$(cat "$cache")
-        [ -z "$cached" ] && return
-        resolved=$(same_repository_checkout_root "$cached" "$common") && {
-            printf '%s\n' "$resolved"
-            return
-        }
-    fi
-    candidate=$(tail -n 400 "$session_file" 2>/dev/null \
-        | jq -Rr 'fromjson? | select(.type == "assistant" and .message.role == "assistant")
-            | .message.content[]?
-            | select(.type == "tool_use" and .name == "Bash")
-            | .input.command? // empty' \
-        | executed_checkout_candidates \
-        | awk '{ last[NR] = $0 } END { for (i = NR; i >= 1; i--) print last[i] }')
-    local dir
-    while IFS= read -r dir; do
-        [ -n "$dir" ] || continue
-        [ "$dir" = "$cwd" ] && continue
-        resolved=$(same_repository_checkout_root "$dir" "$common") || continue
-        mkdir -p /tmp/claude 2>/dev/null
-        printf '%s' "$resolved" > "$cache"
-        printf '%s\n' "$resolved"
-        return
-    done <<< "$candidate"
-    mkdir -p /tmp/claude 2>/dev/null
-    : > "$cache"
-}
-
-IS_DIRTY=false
-BRANCH=""
-BRANCH_NAME=""
-HEAD_SHA=""
-GIT_ROOT=""
-IN_WORKTREE=false
-WORKTREE_NAME=""
-GIT_CWD="$CWD"
-INFERRED_DIR=$(infer_working_dir "$SESSION_ID" "$CWD")
-[ -n "$INFERRED_DIR" ] && GIT_CWD="$INFERRED_DIR"
-if [ -d "$GIT_CWD" ] && git -C "$GIT_CWD" rev-parse --git-dir > /dev/null 2>&1; then
-    GIT_ROOT=$(git -C "$GIT_CWD" rev-parse --show-toplevel 2>/dev/null)
-    BRANCH_NAME=$(git -C "$GIT_CWD" branch --show-current 2>/dev/null)
-    HEAD_SHA=$(git -C "$GIT_CWD" rev-parse HEAD 2>/dev/null)
-    BRANCH="$BRANCH_NAME"
-    [ -z "$BRANCH" ] && BRANCH="${HEAD_SHA:0:8}"
-    # Detect worktree: git-common-dir differs from git-dir when in a worktree
-    GIT_DIR=$(git -C "$GIT_CWD" rev-parse --git-dir 2>/dev/null)
-    GIT_COMMON=$(git -C "$GIT_CWD" rev-parse --git-common-dir 2>/dev/null)
-    if [ -n "$GIT_DIR" ] && [ -n "$GIT_COMMON" ]; then
-        # Normalize paths for comparison
-        GIT_DIR_REAL=$(cd "$GIT_CWD" && cd "$GIT_DIR" 2>/dev/null && pwd)
-        GIT_COMMON_REAL=$(cd "$GIT_CWD" && cd "$GIT_COMMON" 2>/dev/null && pwd)
-        if [ "$GIT_DIR_REAL" != "$GIT_COMMON_REAL" ]; then
-            IN_WORKTREE=true
-            WORKTREE_NAME="${GIT_CWD##*/}"
-        fi
-    fi
-    if [ -n "$BRANCH" ]; then
-        # Use git diff-index for fast dirty check (single call, no untracked scan)
-        if ! git -C "$GIT_CWD" diff-index --quiet HEAD -- 2>/dev/null; then
-            IS_DIRTY=true
-        fi
-
-        if $IN_WORKTREE; then
-            local_wt="${magenta}⌥${WORKTREE_NAME}${reset} "
-            if $IS_DIRTY; then
-                GIT_INFO=" ${local_wt}${orange}(${BRANCH}${red}*${orange})${reset}"
-            else
-                GIT_INFO=" ${local_wt}${green}(${BRANCH})${reset}"
-            fi
-        elif $IS_DIRTY; then
-            GIT_INFO=" ${orange}(${BRANCH}${red}*${orange})${reset}"
-        else
-            GIT_INFO=" ${green}(${BRANCH})${reset}"
-        fi
-        # Ahead/behind
-        UPSTREAM=""
-        [ -n "$BRANCH_NAME" ] && UPSTREAM=$(git -C "$GIT_CWD" rev-parse --abbrev-ref "${BRANCH_NAME}@{upstream}" 2>/dev/null)
-        if [ -n "$UPSTREAM" ]; then
-            COUNTS=$(git -C "$GIT_CWD" rev-list --left-right --count HEAD..."${UPSTREAM}" 2>/dev/null)
-            AHEAD=$(echo "$COUNTS" | cut -f1)
-            BEHIND=$(echo "$COUNTS" | cut -f2)
-            AB=""
-            [ "$AHEAD" -gt 0 ] 2>/dev/null && AB="↑${AHEAD}"
-            [ "$BEHIND" -gt 0 ] 2>/dev/null && AB="${AB}↓${BEHIND}"
-            [ -n "$AB" ] && GIT_INFO="${GIT_INFO}${cyan}${AB}${reset}"
-        fi
-    fi
-fi
-
-# ── PR state indicator (cached 90s) ────────────────────
-PR_BADGE=""
-PR_NUMBER=""
-PR_TITLE=""
-PR_URL=""
-if [ -n "$GIT_ROOT" ] && [ -n "$HEAD_SHA" ] && [ "$BRANCH_NAME" != "main" ] && [ "$BRANCH_NAME" != "master" ] && command -v gh >/dev/null 2>&1; then
-    pr_ref="${BRANCH_NAME:-$HEAD_SHA}"
-    pr_cache_key=$(printf '%s\0%s' "$GIT_ROOT" "$pr_ref" | cksum)
-    pr_cache_key="${pr_cache_key%% *}"
-    pr_cache_file="/tmp/claude/statusline-pr-${pr_cache_key}.json"
-    pr_cache_max_age=90
-    pr_needs_refresh=true
-
-    if [ -f "$pr_cache_file" ]; then
-        pr_mtime=$(file_mtime "$pr_cache_file")
-        pr_now=$(date +%s)
-        pr_age=$(( pr_now - pr_mtime ))
-        [ "$pr_age" -lt "$pr_cache_max_age" ] && pr_needs_refresh=false
-    fi
-
-    if $pr_needs_refresh; then
-        # Fire-and-forget background refresh
-        (
-            if [ -n "$BRANCH_NAME" ]; then
-                pr_data=$(cd "$GIT_ROOT" && gh pr view "$BRANCH_NAME" --json state,isDraft,reviewDecision,statusCheckRollup,number,title,url 2>/dev/null)
-            else
-                repo_slug=$(cd "$GIT_ROOT" && gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null)
-                pr_number=""
-                if [ -n "$repo_slug" ]; then
-                    pr_number=$(gh api "repos/${repo_slug}/commits/${HEAD_SHA}/pulls" --jq "map(select(.state == \"open\" and .head.sha == \"${HEAD_SHA}\")) | first | .number // empty" 2>/dev/null)
-                fi
-                pr_data=""
-                [ -n "$pr_number" ] && pr_data=$(cd "$GIT_ROOT" && gh pr view "$pr_number" --json state,isDraft,reviewDecision,statusCheckRollup,number,title,url 2>/dev/null)
-            fi
-            pr_tmp="${pr_cache_file}.${BASHPID:-$$}.tmp"
-            if [ -n "$pr_data" ] && echo "$pr_data" | jq -e '.state' >/dev/null 2>&1; then
-                printf '%s\n' "$pr_data" > "$pr_tmp"
-            else
-                printf '%s\n' '{"state":"NONE"}' > "$pr_tmp"
-            fi
-            mv -f "$pr_tmp" "$pr_cache_file"
-        ) &
-    fi
-
-    # Always read from cache
-    if [ -f "$pr_cache_file" ]; then
-        eval "$(jq -r '
-            "pr_state=" + ((.state // "NONE") | @sh),
-            "pr_draft=" + ((.isDraft // false | tostring) | @sh),
-            "pr_review=" + ((.reviewDecision // "NONE") | @sh),
-            "pr_checks=" + (([.statusCheckRollup[]? | .status] | if any(. == "FAILURE") then "FAIL" elif any(. == "PENDING") then "PENDING" else "PASS" end) | @sh),
-            "PR_NUMBER=" + ((.number // "" | tostring) | @sh),
-            "PR_TITLE=" + ((.title // "" | gsub("[\u0000-\u001f\u007f]"; " ")) | @sh),
-            "PR_URL=" + ((.url // "") | @sh)
-        ' "$pr_cache_file" 2>/dev/null)"
-
-        if [ "$pr_state" = "OPEN" ]; then
-            if [ "$pr_draft" = "true" ]; then
-                PR_BADGE="${dim}[draft]${reset}"
-            elif [ "$pr_checks" = "FAIL" ]; then
-                PR_BADGE="${red}[PR✗]${reset}"
-            elif [ "$pr_review" = "CHANGES_REQUESTED" ]; then
-                PR_BADGE="${orange}[PR△]${reset}"
-            elif [ "$pr_review" = "APPROVED" ] && [ "$pr_checks" != "FAIL" ]; then
-                PR_BADGE="${green}[PR✓]${reset}"
-            elif [ "$pr_checks" = "PENDING" ]; then
-                PR_BADGE="${yellow}[PR⋯]${reset}"
-            else
-                PR_BADGE="${cyan}[PR]${reset}"
-            fi
-        fi
-    fi
-fi
-
-# ── Directory name ──────────────────────────────────────
-# Strip to last path component. Handle both / (Unix) and \ (Windows/MSYS).
-DIR_NAME="${CWD##*/}"
-DIR_NAME="${DIR_NAME##*\\}"
 
 # ── Fetch rate limits + profile (background, never blocking) ──
 
@@ -3590,72 +3203,6 @@ detect_cols() {
 COLS=$(detect_cols)
 NARROW_THRESHOLD="${NARROW_THRESHOLD:-60}"
 
-# ── Branch name compression ──────────────────────────────
-# Long branches overflow the top row under Claude Code's status area (the
-# status area is narrower than the terminal). If the line overflows, the rest
-# of the statusline is hidden. We keep the most informative piece of the name
-# (typically a ticket id) and trim aggressively.
-#
-# Strategy:
-#   1. Strip an optional BRANCH_PREFIX_STRIP (e.g., your git username prefix).
-#   2. If the remainder looks like "<TICKET>/<slug>" (e.g. "AGI-427/foo-bar"),
-#      keep the ticket + a trimmed slug.
-#   3. Hard-cap at MAX_BRANCH chars with an ellipsis on the end.
-SHORT_GIT_INFO="$GIT_INFO"
-TINY_GIT_INFO=""
-if [ -n "$BRANCH" ]; then
-    SHORT_BRANCH="$BRANCH"
-    # Optional user-configured prefix strip (e.g. "andrew/" -> "").
-    if [ -n "${BRANCH_PREFIX_STRIP:-}" ]; then
-        case "$SHORT_BRANCH" in
-            "$BRANCH_PREFIX_STRIP"*) SHORT_BRANCH="${SHORT_BRANCH#$BRANCH_PREFIX_STRIP}" ;;
-        esac
-    fi
-    # If still prefixed (e.g. "feat/AGI-123/foo"), strip everything before the
-    # last slash EXCEPT when the part before the last slash looks like a ticket
-    # id (e.g. "AGI-123"). In that case keep "<ticket>/<slug>".
-    if [[ "$SHORT_BRANCH" == */* ]]; then
-        lead="${SHORT_BRANCH%/*}"
-        tail="${SHORT_BRANCH##*/}"
-        # detect ticket-like leading segment: LETTERS-DIGITS
-        if [[ "${lead##*/}" =~ ^[A-Za-z]+-[0-9]+$ ]]; then
-            SHORT_BRANCH="${lead##*/}/${tail}"
-        else
-            SHORT_BRANCH="$tail"
-        fi
-    fi
-
-    MAX_BRANCH="${MAX_BRANCH:-24}"
-    CAPPED_BRANCH="$SHORT_BRANCH"
-    if [ "${#SHORT_BRANCH}" -gt "$MAX_BRANCH" ]; then
-        CAPPED_BRANCH="${SHORT_BRANCH:0:$((MAX_BRANCH-1))}…"
-        SHORT_BRANCH="$CAPPED_BRANCH"
-    fi
-
-    DIRTY=""
-    $IS_DIRTY && DIRTY="${red}*"
-
-    AB_SUFFIX=""
-    if [ -n "$UPSTREAM" ]; then
-        AB=""
-        [ "$AHEAD" -gt 0 ] 2>/dev/null && AB="↑${AHEAD}"
-        [ "$BEHIND" -gt 0 ] 2>/dev/null && AB="${AB}↓${BEHIND}"
-        [ -n "$AB" ] && AB_SUFFIX="${cyan}${AB}${reset}"
-    fi
-
-    # PR badge appended to branch info
-    local_pr_badge=""
-    [ -n "$PR_BADGE" ] && local_pr_badge="${PR_BADGE}"
-
-    if [ -n "$DIRTY" ]; then
-        SHORT_GIT_INFO=" ${orange}(${SHORT_BRANCH}${DIRTY}${orange})${reset}${AB_SUFFIX}${local_pr_badge}"
-        TINY_GIT_INFO=" ${orange}(${CAPPED_BRANCH}${DIRTY}${orange})${reset}${local_pr_badge}"
-    else
-        SHORT_GIT_INFO=" ${green}(${SHORT_BRANCH})${reset}${AB_SUFFIX}${local_pr_badge}"
-        TINY_GIT_INFO=" ${green}(${CAPPED_BRANCH})${reset}${local_pr_badge}"
-    fi
-fi
-
 # ── Shared pre-render ──────────────────────────────────────
 DAILY_SUFFIX=""
 if [ "$(awk "BEGIN {print ($DAILY_COST > $COST + 0.01)}")" = "1" ]; then
@@ -3678,41 +3225,19 @@ if [ -x "$HOME/.accounts/bin/claude" ] && [ -n "$SESSION_ID" ] &&
     UNSUP_BADGE="${red}UNSUPERVISED${reset}"
 fi
 
-render_pr_row() {
-    [ -z "$PR_NUMBER" ] && return
-    local pr_title="$PR_TITLE"
-    local pr_title_max=$((COLS - 10 - ${#PR_NUMBER}))
-    [ "$pr_title_max" -lt 1 ] && pr_title_max=1
-    if [ "${#pr_title}" -gt "$pr_title_max" ]; then
-        pr_title="${pr_title:0:$((pr_title_max-1))}…"
-    fi
-    printf "\n${white}%-7s${reset} ${cyan}#%s${reset} %s" "pr" "$PR_NUMBER" "$pr_title"
-}
-
 # ── Render: default (multi-line) ──────────────────────────
 render_default() {
     # Labeled identity block — one fact per row, consistent with
     # context/left/usage rows below.
     [ -n "$SESSION_NAME" ] && \
         printf "${white}%-7s${reset} %b\n" "name"    "${white}${SESSION_NAME}${reset}"
-    printf "${white}%-7s${reset} %b\n" "model"   "${blue}${MODEL}${reset}${EFFORT}${FAST_MODE}${UNSUP_BADGE:+ ${UNSUP_BADGE}}"
+    printf "${white}%-7s${reset} %b\n" "model"   "${blue}${MODEL}${reset}${EFFORT}${FAST_MODE}${UNSUP_BADGE:+ ${UNSUP_BADGE}}${FOCUS}"
     [ -n "$ACCT_EMAIL" ] && \
         printf "${white}%-7s${reset} %b\n" "account" "${ACCOUNT_LABEL}${ACCOUNT_ROUTED_SUFFIX}"
-    REPO_LABEL="${cyan}${DIR_NAME}${reset}"
-    if [ -n "$BRANCH" ]; then
-        if $IN_WORKTREE; then
-            REPO_LABEL="${magenta}⌥ ${reset}${REPO_LABEL} ${dim}worktree${reset}"
-        else
-            REPO_LABEL="${REPO_LABEL} ${dim}primary${reset}"
-        fi
-    fi
-    printf  "${white}%-7s${reset} %b"   "repo"    "${REPO_LABEL}${SHORT_GIT_INFO}${FOCUS}"
-    render_pr_row
-
     # Detail lines (dimmer for visual hierarchy). CONTEXT_PCT carries the
     # API's sub-percent precision; CONTEXT_INT still drives bar + color.
     ctx_line="${white}$(printf "%-7s" "context")${reset} ${CTX_BAR} ${CTX_COLOR}$(fmt_pct "${CONTEXT_PCT:-$CONTEXT_INT}")${reset}"
-    printf "\n%b" "$ctx_line"
+    printf "%b" "$ctx_line"
 
     # Headroom bar for the current 5h window — how much you've got LEFT.
     # Uses interpolated five_hour_pct from the rate-limit block above.
@@ -3782,15 +3307,6 @@ render_narrow() {
     # Identity line: model + effort + fast (no label — it's the obvious row).
     printf "%b" "${blue}${MODEL}${reset}${EFFORT}${FAST_MODE}${UNSUP_BADGE:+ ${UNSUP_BADGE}}"
 
-    # Repo + short branch + dirty marker. Reuse SHORT_GIT_INFO when it fits,
-    # else fall back to TINY_GIT_INFO (already capped via MAX_BRANCH).
-    if [ -n "$BRANCH" ]; then
-        local git_seg="$TINY_GIT_INFO"
-        [ "$COLS" -ge 50 ] 2>/dev/null && [ -n "$SHORT_GIT_INFO" ] && git_seg="$SHORT_GIT_INFO"
-        printf "\n${cyan}%s${reset}%b" "$DIR_NAME" "$git_seg"
-    fi
-    render_pr_row
-
     # Context — bar shrinks at narrower widths, percent always shown.
     local ctx_pct="${CONTEXT_PCT:-$CONTEXT_INT}"
     local ctx_bar
@@ -3822,20 +3338,7 @@ render_narrow() {
 
 # ── Render: sigil (single dense line) ─────────────────────
 render_sigil() {
-    local s=" "  # separator (space)
     local dot=" ${dim}·${reset} "
-
-    # Git segment
-    local git_seg=""
-    if [ -n "$BRANCH" ]; then
-        git_seg="${cyan}⎇${reset} "
-        $IS_DIRTY && git_seg+="${orange}${BRANCH}${red}✦${reset}" || git_seg+="${green}${BRANCH}${reset}"
-        [ -n "$UPSTREAM" ] && {
-            [ "$AHEAD" -gt 0 ] 2>/dev/null && git_seg+="${cyan}↑${AHEAD}${reset}"
-            [ "$BEHIND" -gt 0 ] 2>/dev/null && git_seg+="${cyan}↓${BEHIND}${reset}"
-        }
-        [ -n "$PR_BADGE" ] && git_seg+="${PR_BADGE}"
-    fi
 
     # Rate limit segment
     local rate_seg=""
@@ -3864,18 +3367,15 @@ render_sigil() {
     if [ "$COLS" -ge 120 ]; then
         out+="${dot}${magenta}\$${COST_FMT}${reset}${DAILY_SUFFIX}"
         out+="${dot}${ctx_seg}"
-        [ -n "$git_seg" ] && out+="${dot}${git_seg}"
         [ -n "$rate_seg" ] && out+="${dot}${rate_seg}"
         [ -n "$weekly_seg" ] && out+="${dot}${weekly_seg}"
     elif [ "$COLS" -ge 80 ]; then
         out+="${dot}${magenta}\$${COST_FMT}${reset}"
         out+="${dot}${ctx_seg}"
-        [ -n "$git_seg" ] && out+="${dot}${git_seg}"
         [ -n "$rate_seg" ] && out+="${dot}${rate_seg}"
     else
         out+="${dot}${magenta}\$${COST_FMT}${reset}"
         out+="${dot}${CTX_COLOR}${CONTEXT_INT}%${reset}"
-        [ -n "$BRANCH" ] && out+="${dot}${BRANCH}"
         [ -n "$five_hour_pct" ] && out+="${dot}${five_hour_pct}%"
     fi
 
@@ -3891,8 +3391,6 @@ render_rprompt() {
     local zo='%F{215}'    # orange
     local zr='%F{203}'    # red
     local zy='%F{220}'    # yellow
-    local zc='%F{73}'     # cyan
-    local zd='%F{240}'    # dim
     local zf='%f'         # reset
 
     # Context color for zsh
@@ -3909,20 +3407,9 @@ render_rprompt() {
         [ "$five_hour_pct" -ge 50 ] 2>/dev/null && [ "$five_hour_pct" -lt 70 ] && zrl_color="$zo"
     fi
 
-    # Git segment
-    local zgit=""
-    if [ -n "$BRANCH" ]; then
-        if $IS_DIRTY; then
-            zgit="${zo}⎇${BRANCH}${zr}✦${zf}"
-        else
-            zgit="${zg}⎇${BRANCH}${zf}"
-        fi
-    fi
-
     # Build the rprompt string
     local rp="${zb}◈${zf} ${zm}\$${COST_FMT}${zf}"
     rp+=" ${zctx_color}${CONTEXT_INT}%%${zf}"
-    [ -n "$zgit" ] && rp+=" ${zgit}"
     [ -n "$five_hour_pct" ] && rp+=" ${zrl_color}${five_hour_pct}%%${zf}"
 
     # Write to file for zsh to pick up
@@ -4043,14 +3530,6 @@ render_iterm2() {
         emit_iterm2_var "claude_cost" "\$${COST_FMT}${DAILY_SUFFIX:+ ($DAILY_FMT/d)}"
         emit_iterm2_var "claude_ctx" "ctx:${CONTEXT_INT}%"
 
-        local git_val=""
-        [ -n "$BRANCH" ] && {
-            git_val="$BRANCH"
-            $IS_DIRTY && git_val+="*"
-            [ "$AHEAD" -gt 0 ] 2>/dev/null && git_val+=" ↑${AHEAD}"
-            [ "$BEHIND" -gt 0 ] 2>/dev/null && git_val+=" ↓${BEHIND}"
-        }
-        emit_iterm2_var "claude_git" "$git_val"
         emit_iterm2_var "claude_rate" "${five_hour_pct:-0}% / ${seven_day_pct:-0}%"
 
     elif [ -n "$KITTY_WINDOW_ID" ]; then
@@ -4058,10 +3537,6 @@ render_iterm2() {
         local title="◈ ${MODEL}"
         title+=" · \$${COST_FMT}"
         title+=" · ctx:${CONTEXT_INT}%"
-        [ -n "$BRANCH" ] && {
-            title+=" · ${BRANCH}"
-            $IS_DIRTY && title+="*"
-        }
         [ -n "$five_hour_pct" ] && title+=" · rate:${five_hour_pct}%"
         emit_terminal_title 2 "$title"
     fi
@@ -4074,12 +3549,8 @@ render_iterm2() {
 FORMAT="${STATUSLINE_FORMAT:-${FORMAT:-default}}"
 
 # ── Set terminal tab title ────────────────────────────────
-TAB_TITLE="${DIR_NAME}"
-[ -n "$BRANCH" ] && [ "$BRANCH" != "main" ] && [ "$BRANCH" != "master" ] && TAB_TITLE="${DIR_NAME} (${SHORT_BRANCH})"
-SESSION_TOPIC=$(session_topic "$SESSION_ID" "$CWD")
 SESSION_NAME=$(session_custom_name "$TRANSCRIPT_PATH" "$SESSION_ID")
-[ -n "$SESSION_TOPIC" ] && TAB_TITLE="${SESSION_TOPIC} — ${TAB_TITLE}"
-emit_terminal_title 0 "$TAB_TITLE"
+render_terminal_tab_title
 
 render_multiline() {
     case "$FORMAT" in

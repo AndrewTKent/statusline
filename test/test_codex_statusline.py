@@ -65,7 +65,7 @@ class CodexStatuslineTest(unittest.TestCase):
         self.assertTrue(codex_statusline.paths_related("/tmp/project/src", "/tmp/project"))
         self.assertFalse(codex_statusline.paths_related("/tmp/project-a", "/tmp/project-b"))
 
-    def test_snapshot_follows_tool_workdirs_and_returns_to_launch_checkout(self) -> None:
+    def test_dashboard_follows_tool_workdirs_and_returns_to_launch_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir).resolve()
             project = root / "project"
@@ -94,10 +94,17 @@ class CodexStatuslineTest(unittest.TestCase):
                     stream.write(json.dumps({"type": "response_item", "payload": payload}) + "\n")
 
             def snapshot() -> dict:
-                return codex_statusline.snapshot_for_thread(
-                    thread, codex_statusline.TokenSummary(0, 0, 0, 0, 0, 0), {}, str(project),
-                    datetime.now(), include_pull_request=False,
-                )
+                args = codex_statusline.parse_args(["--all", "--cwd", str(project)])
+                with (
+                    mock.patch.object(codex_statusline, "STATE_DB", rollout),
+                    mock.patch.object(codex_statusline, "sqlite_connect"),
+                    mock.patch.object(codex_statusline, "select_threads", return_value=[thread]),
+                    mock.patch.object(
+                        codex_statusline, "token_summary",
+                        return_value=codex_statusline.TokenSummary(0, 0, 0, 0, 0, 0),
+                    ),
+                ):
+                    return codex_statusline.all_sessions_snapshot(args)["sessions"][0]
 
             append({"type": "function_call", "name": "exec_command", "arguments": json.dumps({
                 "cmd": "git status", "workdir": str(worktree),
@@ -145,404 +152,85 @@ class CodexStatuslineTest(unittest.TestCase):
                     [expected] if expected else [],
                 )
 
-    def test_query_pull_request_resolves_branch(self) -> None:
-        payload = json.dumps(
-            {
-                "number": 314,
-                "state": "OPEN",
-                "title": "Show Pull Request Linkage",
-                "url": "https://github.com/acme/widget-app/pull/314",
-            }
+    def test_single_session_snapshot_skips_checkout_commands(self) -> None:
+        thread = codex_statusline.Thread(
+            id="single", source="cli", rollout_path="/missing/single.jsonl", cwd=str(MODULE_PATH.parent),
+            created_at=1, updated_at=2, title="", tokens_used=0, model="",
+            reasoning_effort="", sandbox_policy="", approval_mode="", git_branch="main", archived=0,
         )
-        with mock.patch.object(
-            codex_statusline.subprocess,
-            "check_output",
-            return_value=payload,
-        ) as check_output:
-            pull_request = codex_statusline.query_pull_request(
-                "/work/logistics-app",
-                "andrew/pr-linkage",
-                "a1379d1",
-            )
+        args = codex_statusline.parse_args(["--thread-id", thread.id])
+        with (
+            mock.patch.object(codex_statusline, "STATE_DB", MODULE_PATH),
+            mock.patch.object(codex_statusline, "sqlite_connect"),
+            mock.patch.object(codex_statusline, "select_thread", return_value=thread),
+            mock.patch.object(codex_statusline, "select_descendant_threads", return_value=[]),
+            mock.patch.object(
+                codex_statusline, "token_summary",
+                return_value=codex_statusline.TokenSummary(0, 0, 0, 0, 0, 0),
+            ),
+            mock.patch.object(codex_statusline.subprocess, "check_output") as command,
+        ):
+            codex_statusline.snapshot(args)
 
-        self.assertEqual(pull_request["number"], 314)
-        self.assertEqual(pull_request["title"], "Show Pull Request Linkage")
-        command = check_output.call_args.args[0]
-        self.assertEqual(command[:3], ["gh", "pr", "view"])
-        self.assertEqual(command[3], "andrew/pr-linkage")
+        checkout_commands = [call.args[0] for call in command.call_args_list if call.args[0][0] in {"git", "gh"}]
+        self.assertEqual(checkout_commands, [])
 
-    def test_query_pull_request_resolves_detached_head(self) -> None:
-        payload = json.dumps(
-            {
-                "number": 314,
-                "state": "OPEN",
-                "title": "Show Pull Request Linkage",
-                "url": "https://github.com/acme/widget-app/pull/314",
-            }
-        )
-        with mock.patch.object(
-            codex_statusline.subprocess,
-            "check_output",
-            side_effect=["acme/widget-app\n", "314\n", payload],
-        ) as check_output:
-            pull_request = codex_statusline.query_pull_request(
-                "/work/logistics-app",
-                "",
-                "a1379d1309d15399bb8ca20dbc2fb8a1ce6a8065",
-            )
-
-        self.assertEqual(pull_request["number"], 314)
-        commands = [call.args[0] for call in check_output.call_args_list]
-        self.assertEqual(commands[0][:3], ["gh", "repo", "view"])
-        self.assertEqual(commands[1][:2], ["gh", "api"])
-        self.assertEqual(commands[2][:3], ["gh", "pr", "view"])
-
-    def test_pr_refresh_lock_can_be_reused_after_owner_releases_it(self) -> None:
+    def test_claude_formats_omit_checkout_details(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            cache_file = Path(tmpdir) / "statusline-pr.json"
-            lock_file = Path(f"{cache_file}.lock")
-            descriptor = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-            codex_statusline.fcntl.flock(
-                descriptor,
-                codex_statusline.fcntl.LOCK_EX | codex_statusline.fcntl.LOCK_NB,
-            )
-            try:
-                with mock.patch.object(codex_statusline.subprocess, "Popen") as popen:
-                    codex_statusline.start_pr_cache_refresh(
-                        cache_file,
-                        "/work/logistics-app",
-                        "andrew/pr-linkage",
-                        "a1379d1",
-                    )
-                popen.assert_not_called()
-            finally:
-                os.close(descriptor)
-
-            child = mock.Mock()
-            child.poll.return_value = None
-            with mock.patch.object(codex_statusline.subprocess, "Popen", return_value=child) as popen:
-                codex_statusline.start_pr_cache_refresh(
-                    cache_file,
-                    "/work/logistics-app",
-                    "andrew/pr-linkage",
-                    "a1379d1",
-                )
-
-            popen.assert_called_once()
-            self.assertEqual(len(popen.call_args.kwargs["pass_fds"]), 1)
-            codex_statusline.PR_REFRESH_PROCESSES.clear()
-
-    def test_reap_pr_cache_refreshes_drops_completed_children(self) -> None:
-        completed = mock.Mock()
-        completed.poll.return_value = 0
-        running = mock.Mock()
-        running.poll.return_value = None
-        codex_statusline.PR_REFRESH_PROCESSES[:] = [completed, running]
-
-        codex_statusline.reap_pr_cache_refreshes()
-
-        self.assertEqual(codex_statusline.PR_REFRESH_PROCESSES, [running])
-        completed.poll.assert_called_once_with()
-        running.poll.assert_called_once_with()
-        codex_statusline.PR_REFRESH_PROCESSES.clear()
-
-    def test_claude_statusline_renders_pr_below_repo_for_branch_and_detached_head(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            pr_number = 314
             tmp = Path(tmpdir)
             home = tmp / "home"
             cache = tmp / "cache"
-            project = tmp / "logistics-app"
-            fake_bin = tmp / "bin"
-            for path in (home / ".claude", cache, project, fake_bin):
-                path.mkdir(parents=True, exist_ok=True)
-            (home / ".claude/statusline.conf").write_text("MAX_COLS=100\n")
-
+            project = tmp / "fixture-project"
+            stubs = tmp / "stubs"
+            commands = tmp / "checkout-commands"
+            for path in (home / ".claude", cache, project, stubs):
+                path.mkdir(parents=True)
+            for command in ("git", "gh"):
+                stub = stubs / command
+                stub.write_text('#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$CHECKOUT_COMMANDS"\nexit 97\n')
+                stub.chmod(0o755)
+            (home / ".claude/statusline.conf").write_text("MAX_COLS=120\n")
+            subprocess.run(["git", "init", "-b", "feature/fixture-branch"], cwd=project, check=True, capture_output=True)
             subprocess.run(
-                ["git", "init", "-b", "main"],
-                cwd=project,
-                check=True,
-                capture_output=True,
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial"],
+                cwd=project, check=True, capture_output=True,
             )
-            (project / "README.md").write_text("fixture\n")
-            subprocess.run(["git", "add", "README.md"], cwd=project, check=True)
-            subprocess.run(
-                [
-                    "git",
-                    "-c",
-                    "user.name=Statusline Test",
-                    "-c",
-                    "user.email=statusline@example.com",
-                    "commit",
-                    "-m",
-                    "fixture",
-                ],
-                cwd=project,
-                check=True,
-                capture_output=True,
-            )
-            subprocess.run(
-                ["git", "checkout", "-b", "andrew/pr-linkage"],
-                cwd=project,
-                check=True,
-                capture_output=True,
-            )
-
-            fake_gh = fake_bin / "gh"
-            fake_gh.write_text(
-                "#!/usr/bin/env bash\n"
-                "if [[ \"$1\" == pr && \"$2\" == view ]]; then\n"
-                "  printf '%s\\n' \"$FAKE_PR_JSON\"\n"
-                "elif [[ \"$1\" == repo && \"$2\" == view ]]; then\n"
-                "  printf '%s\\n' 'acme/widget-app'\n"
-                "elif [[ \"$1\" == api ]]; then\n"
-                f"  printf '%s\\n' '{pr_number}'\n"
-                "fi\n"
-            )
-            fake_gh.chmod(0o755)
-
             script = tmp / "statusline.sh"
-            script.write_text(
-                (MODULE_PATH.with_name("statusline.sh"))
-                .read_text()
-                .replace("/tmp/claude", str(cache))
-            )
-            fixture = json.loads(
-                (MODULE_PATH.parents[1] / "test/fixtures/input.json").read_text()
-            )
+            script.write_text(MODULE_PATH.with_name("statusline.sh").read_text().replace("/tmp/claude", str(cache)))
+            fixture = json.loads((MODULE_PATH.parents[1] / "test/fixtures/input.json").read_text())
             fixture["workspace"]["current_dir"] = str(project)
-            env = {
-                **os.environ,
-                "FAKE_PR_JSON": json.dumps(
-                    {
-                        "number": pr_number,
-                        "state": "OPEN",
-                        "isDraft": False,
-                        "reviewDecision": "REVIEW_REQUIRED",
-                        "statusCheckRollup": [],
-                        "title": "Show Pull Request Linkage",
-                        "url": "https://github.com/acme/widget-app/pull/314",
+
+            formats = ("default", "narrow", "sigil", "rprompt", "sparkline", "iterm2", "kitty")
+            for mode in formats:
+                with self.subTest(mode=mode):
+                    env = {
+                        **os.environ,
+                        "HOME": str(home),
+                        "PATH": f"{stubs}:{os.environ['PATH']}",
+                        "CHECKOUT_COMMANDS": str(commands),
+                        "STATUSLINE_FORMAT": "iterm2" if mode == "kitty" else mode,
+                        "SHARED_ACCOUNT_SNAPSHOT": "0",
+                        "ITERM_SESSION_ID": "test" if mode == "iterm2" else "",
+                        "KITTY_WINDOW_ID": "1" if mode == "kitty" else "",
                     }
-                ),
-                "HOME": str(home),
-                "PATH": f"{fake_bin}:{os.environ['PATH']}",
-                "STATUSLINE_FORMAT": "default",
-                "TZ": "America/Los_Angeles",
-            }
-
-            def render() -> list[str]:
-                result = subprocess.run(
-                    ["bash", str(script)],
-                    cwd=project,
-                    env=env,
-                    input=json.dumps(fixture),
-                    text=True,
-                    capture_output=True,
-                    check=True,
-                )
-                return re.sub(r"\x1b(?:\[[0-9;]*m|\][^\a]*\a)", "", result.stdout).splitlines()
-
-            render()
-            deadline = time.monotonic() + 10
-            while not list(cache.glob("statusline-pr-*.json")) and time.monotonic() < deadline:
-                time.sleep(0.02)
-            branch_lines = render()
-            branch_repo_index = next(i for i, line in enumerate(branch_lines) if line.startswith("repo"))
-            self.assertTrue(branch_lines[branch_repo_index + 1].startswith("pr"))
-            self.assertIn(f"#{pr_number}", branch_lines[branch_repo_index + 1])
-            self.assertIn("Pull Request Linkage", branch_lines[branch_repo_index + 1])
-
-            (home / ".claude/statusline.conf").write_text("MAX_COLS=50\n")
-            narrow_lines = render()
-            narrow_repo_index = next(
-                i for i, line in enumerate(narrow_lines) if line.startswith(project.name)
-            )
-            self.assertTrue(narrow_lines[narrow_repo_index + 1].startswith("pr"))
-            self.assertIn(f"#{pr_number}", narrow_lines[narrow_repo_index + 1])
-            (home / ".claude/statusline.conf").write_text("MAX_COLS=100\n")
-
-            subprocess.run(
-                ["git", "checkout", "--detach"],
-                cwd=project,
-                check=True,
-                capture_output=True,
-            )
-            render()
-            deadline = time.monotonic() + 10
-            while len(list(cache.glob("statusline-pr-*.json"))) < 2 and time.monotonic() < deadline:
-                time.sleep(0.02)
-            detached_lines = render()
-            detached_repo_index = next(
-                i for i, line in enumerate(detached_lines) if line.startswith("repo")
-            )
-            self.assertTrue(detached_lines[detached_repo_index + 1].startswith("pr"))
-            self.assertIn(f"#{pr_number}", detached_lines[detached_repo_index + 1])
-
-    def test_claude_statusline_infers_only_live_executed_worktrees(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir).resolve()
-            home = tmp / "home"
-            cache = tmp / "cache"
-            project = tmp / "project"
-            worktree = tmp / "feature tree"
-            fake_bin = tmp / "bin"
-            for path in (home / ".claude", cache, project, fake_bin):
-                path.mkdir(parents=True, exist_ok=True)
-            (home / ".claude/statusline.conf").write_text("MAX_COLS=100\n")
-            (fake_bin / "gh").write_text("#!/usr/bin/env bash\nexit 1\n")
-            (fake_bin / "gh").chmod(0o755)
-
-            subprocess.run(["git", "init", "-b", "main"], cwd=project, check=True, capture_output=True)
-            (project / "README.md").write_text("fixture\n")
-            subprocess.run(["git", "add", "README.md"], cwd=project, check=True)
-            subprocess.run(
-                [
-                    "git",
-                    "-c",
-                    "user.name=Statusline Test",
-                    "-c",
-                    "user.email=statusline@example.invalid",
-                    "commit",
-                    "-m",
-                    "fixture",
-                ],
-                cwd=project,
-                check=True,
-                capture_output=True,
-            )
-            subprocess.run(
-                ["git", "worktree", "add", "-b", "feature/worktree", str(worktree)],
-                cwd=project,
-                check=True,
-                capture_output=True,
-            )
-
-            script = tmp / "statusline.sh"
-            script.write_text(
-                (MODULE_PATH.with_name("statusline.sh"))
-                .read_text()
-                .replace("/tmp/claude", str(cache))
-            )
-            fixture = json.loads(
-                (MODULE_PATH.parents[1] / "test/fixtures/input.json").read_text()
-            )
-            fixture["workspace"]["current_dir"] = str(project)
-            fixture["session_id"] = "physical-session"
-            project_dir = str(project).replace("/", "-")
-            transcript_dir = home / ".claude/projects" / project_dir
-            transcript_dir.mkdir(parents=True)
-            transcript = transcript_dir / "physical-session.jsonl"
-            transcript.write_text(
-                json.dumps(
-                    {
-                        "type": "user",
-                        "message": {
-                            "role": "user",
-                            "content": f"Do not run git -C {worktree} status",
-                        },
-                    }
-                )
-                + "\n"
-            )
-            env = {
-                **os.environ,
-                "HOME": str(home),
-                "PATH": f"{fake_bin}:{os.environ['PATH']}",
-                "STATUSLINE_FORMAT": "default",
-                "TZ": "America/Los_Angeles",
-            }
-
-            def repo_line() -> str:
-                result = subprocess.run(
-                    ["bash", str(script)],
-                    cwd=project,
-                    env=env,
-                    input=json.dumps(fixture),
-                    text=True,
-                    capture_output=True,
-                    check=True,
-                )
-                lines = re.sub(r"\x1b(?:\[[0-9;]*m|\][^\a]*\a)", "", result.stdout).splitlines()
-                return next(line for line in lines if line.startswith("repo"))
-
-            self.assertIn("main", repo_line())
-            with transcript.open("a") as handle:
-                handle.write(
-                    json.dumps(
-                        {
-                            "type": "assistant",
-                            "message": {
-                                "role": "assistant",
-                                "content": [
-                                    {
-                                        "type": "tool_use",
-                                        "name": "Bash",
-                                        "input": {
-                                            "command": f'printf %s "do not switch: git -C {worktree} status"'
-                                        },
-                                    }
-                                ],
-                            },
-                        }
+                    result = subprocess.run(
+                        ["bash", str(script)],
+                        cwd=project,
+                        env=env,
+                        input=json.dumps(fixture), text=True, capture_output=True, check=True,
                     )
-                    + "\n"
-                )
-            self.assertIn("main", repo_line())
-            with transcript.open("a") as handle:
-                handle.write(
-                    json.dumps(
-                        {
-                            "type": "assistant",
-                            "message": {
-                                "role": "assistant",
-                                "content": [
-                                    {
-                                        "type": "tool_use",
-                                        "name": "Bash",
-                                        "input": {"command": f'git -C "{worktree}" status'},
-                                    }
-                                ],
-                            },
-                        }
-                    )
-                    + "\n"
-                )
-            self.assertIn("⌥ project worktree (worktree)", repo_line())
-
-            logical_root = tmp / "logical"
-            logical_root.symlink_to(tmp, target_is_directory=True)
-            fixture["workspace"]["current_dir"] = str(logical_root / "project")
-            fixture["session_id"] = "logical-session"
-            logical_project_dir = str(logical_root / "project").replace("/", "-")
-            logical_transcript_dir = home / ".claude/projects" / logical_project_dir
-            logical_transcript_dir.mkdir(parents=True)
-            logical_transcript = logical_transcript_dir / "logical-session.jsonl"
-            logical_transcript.write_text(
-                json.dumps(
-                    {
-                        "type": "assistant",
-                        "message": {
-                            "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "tool_use",
-                                    "name": "Bash",
-                                    "input": {
-                                        "command": f'git -C "{logical_root / "feature tree"}" status'
-                                    },
-                                }
-                            ],
-                        },
-                    }
-                )
-                + "\n"
-            )
-            self.assertIn("⌥ project worktree (worktree)", repo_line())
-
-            fixture["workspace"]["current_dir"] = str(project)
-            fixture["session_id"] = "physical-session"
-            worktree.rename(tmp / "deleted-worktree")
-            self.assertIn("main", repo_line())
+                    rendered = re.sub(r"\x1b(?:\[[0-9;]*m|\][^\a]*\a)", "", result.stdout)
+                    if mode == "rprompt":
+                        rendered += (home / ".claude/rprompt.txt").read_text()
+                    self.assertNotRegex(rendered, r"fixture-project|fixture-branch|(?m:^pr +#)")
+                    if mode == "iterm2":
+                        self.assertEqual(re.findall(r"SetUserVar=claude_git=([^\a]*)\a", result.stdout), [""])
+                    if mode == "kitty":
+                        title = re.search(r"\x1b\]2;([^\a]*)\a", result.stdout)
+                        self.assertIsNotNone(title)
+                        self.assertNotIn("fixture-branch", title.group(1))
+            self.assertFalse(commands.exists(), commands.read_text() if commands.exists() else "")
 
     def test_parse_shell_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3203,8 +2891,7 @@ class CodexStatuslineTest(unittest.TestCase):
         """A footer whose board has no local rows: one remote board with a row, one stopped."""
         data = {
             "model_display": "GPT-5.6", "reasoning_effort": "max", "session_age_seconds": 0,
-            "account": "andrew@example.com", "repo": "statusline",
-            "branch": "main", "pull_request": None, "context_window": 1000,
+            "account": "andrew@example.com", "context_window": 1000,
             "tokens": {"today": 0, "week": 0, "lifetime": 0},
             "usage": {"context_window": 1000, "context_used": 0, "session_total": 0, "rate_limits": {}},
         }
@@ -3234,10 +2921,6 @@ class CodexStatuslineTest(unittest.TestCase):
             "reasoning_effort": "max",
             "session_age_seconds": 180,
             "account": "andrew@example.com",
-            "repo": "statusline",
-            "tree": "codex-top",
-            "branch": "feat/codex-top",
-            "pull_request": None,
             "context_window": 1000,
             "tokens": {"today": 4000, "week": 6000, "lifetime": 9000},
             "usage": {
@@ -3292,8 +2975,6 @@ class CodexStatuslineTest(unittest.TestCase):
         self.assertTrue(rendered.splitlines()[-2].startswith("  ⏵⏵"))
         self.assertIn("  account andrew\n", rendered)
         self.assertNotIn("→", rendered)
-        self.assertIn("repo    statusline", rendered)
-        self.assertIn("branch  feat/codex-top", rendered)
         self.assertIn("  context ●●●●●●○○○○○○○○○ 45%", rendered)
         self.assertIn("  weekly  ●●●○○○○○○○○○○○○ 24%", rendered)
         self.assertNotIn("450/1.0k", rendered)
@@ -3338,9 +3019,6 @@ class CodexStatuslineTest(unittest.TestCase):
         expected_labels = [
             "model",
             "account",
-            "repo",
-            "tree",
-            "branch",
             "context",
             "weekly",
             "usage",
@@ -3400,7 +3078,6 @@ class CodexStatuslineTest(unittest.TestCase):
 
         unavailable = {
             **data,
-            "pull_request": None,
             "agents": {"running": []},
             "usage": {
                 **data["usage"],
@@ -4116,7 +3793,7 @@ class CodexStatuslineTest(unittest.TestCase):
                 [
                     "--no-alt-screen",
                     "-c",
-                    'tui.status_line=["model-with-reasoning","project-name","git-branch","context-used","weekly-limit","used-tokens","permissions","approval-mode","task-progress"]',
+                    'tui.status_line=["model-with-reasoning","context-used","weekly-limit","used-tokens","permissions","approval-mode","task-progress"]',
                     "-c",
                     "tui.status_line_use_colors=true",
                     "--model",

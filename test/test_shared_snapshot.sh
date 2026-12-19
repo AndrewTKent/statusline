@@ -16,7 +16,7 @@ sed "s#/tmp/claude#$TEST_TMP#g" "$ROOT/bin/statusline.sh" > "$SANDBOX/statusline
 chmod +x "$SANDBOX/statusline.sh"
 
 VIOLATIONS="$SANDBOX/violations"
-for command_name in curl claude python3; do
+for command_name in curl claude python3 git gh; do
     printf '#!/bin/sh\nprintf "%%s\\n" "$0 $*" >> "$SHARED_TEST_VIOLATIONS"\nexit 97\n' > "$STUBS/$command_name"
     chmod +x "$STUBS/$command_name"
 done
@@ -146,7 +146,7 @@ snapshot_home_files() {
 }
 
 output=$(run_statusline work)
-for expected in "Claude Test" "work" "42.5%" "66%" "17%" "fable" "Personal" "pending" "needs reauth" "15.00k" "1.23k" "⌥ metrics-pane" "#9" "Cached local PR"; do
+for expected in "Claude Test" "work" "42.5%" "66%" "17%" "fable" "Personal" "pending" "needs reauth" "15.00k" "1.23k"; do
     [[ "$output" == *"$expected"* ]] || { printf 'missing shared value: %s\n' "$expected" >&2; exit 1; }
 done
 [[ "$output" != *'■'* ]] || { printf 'a local-machine header rendered with LOCAL_MACHINE_NAME unset\n' >&2; exit 1; }
@@ -159,12 +159,11 @@ lapsed_line=$(printf '%s\n' "$plain_output" | grep 'Lapsed' || true)
 [[ "$plain_output" == *$'model   Claude Test · high\n'* ]] || { printf 'model and effort are jammed together\n' >&2; exit 1; }
 [[ "$plain_output" != *$'\ntime '* ]] || { printf 'a session time row rendered:\n%s\n' "$plain_output" >&2; exit 1; }
 [[ "$plain_output" == *$'\naccount work\n'* ]] || { printf 'the account row carries more than the account:\n%s\n' "$plain_output" >&2; exit 1; }
-[[ "$plain_output" == *$'repo    project\ntree    ⌥ metrics-pane\nbranch  feature/agent-metrics-w…\npr      #9 Cached local PR\n'* ]] || {
-    printf 'checkout identity is not split into readable rows\n' >&2
+[[ "$plain_output" == *$'\naccount work\ncontext '* ]] || {
+    printf 'checkout rows appeared between account and context:\n%s\n' "$plain_output" >&2
     exit 1
 }
-[[ "$plain_output" != *'project ›'* ]] || { printf 'default renderer collapsed checkout identity\n' >&2; exit 1; }
-[[ "$output" == *$'\033]0;metrics-pane'* ]] || { printf 'shared renderer did not refresh terminal title\n' >&2; exit 1; }
+[[ "$output" == *$'\033]0;nested\a'* ]] || { printf 'shared renderer did not refresh terminal title\n' >&2; exit 1; }
 session_line=$(grep '^session ' <<< "$plain_output" || true)
 [[ -n "$session_line" && "$session_line" != *stale* ]] || { printf 'a fresh snapshot rendered its 5-hour row stale: %s\n' "$session_line" >&2; exit 1; }
 clock_text() {  # $1=epoch, as a reset time renders in the renderer's default zone
@@ -584,8 +583,14 @@ narrow_plain=$(printf '%s' "$narrow_output" | sed $'s/\033\\[[0-9;]*m//g')
 narrow_first_line="${narrow_plain%%$'\n'*}"
 [[ "$narrow_first_line" == "model   Claude Test · high" ]] || { printf 'narrow shared renderer padded the first row\n' >&2; exit 1; }
 compact_output=$(STATUSLINE_FORMAT=sigil run_statusline work)
-[[ "$compact_output" == *"project › ⌥ metrics-pane"*"#9"* ]] || {
-    printf 'compact renderer hid worktree or PR identity\n' >&2
+compact_plain=$(printf '%s' "$compact_output" | sed -E $'s/\033\\[[0-9;]*m//g; s/\033\\]0;[^\a]*\a//g')
+[[ "$compact_plain" == "◈ Claude Test · high · 38% · 42.5%" ]] || {
+    printf 'unexpected shared compact render: %s\n' "$compact_plain" >&2
+    exit 1
+}
+iterm_output=$(STATUSLINE_FORMAT=iterm2 ITERM_SESSION_ID=test run_statusline work)
+[[ "$iterm_output" == *$'\033]1337;SetUserVar=claude_git=\a'* ]] || {
+    printf 'shared iTerm2 render did not clear the retired branch variable\n' >&2
     exit 1
 }
 router_state="$TEST_TMP/account-router-parent-$$/state.json"
