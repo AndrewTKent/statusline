@@ -4,7 +4,7 @@ The same dashboard for the Codex CLI: `codex-statusline` launches Codex with a f
 
 ## Install
 
-**Requires:** Codex CLI &middot; Python 3 &middot; `~/.local/bin` on `PATH` &middot; Multi-line statusline (default): `tmux` &middot; Optional: [`gh`](https://cli.github.com/) for PR linkage
+**Requires:** Codex CLI &middot; Python 3 &middot; `~/.local/bin` on `PATH` &middot; Multi-line statusline (default): `tmux`
 
 ```bash
 ./install-codex.sh
@@ -16,7 +16,7 @@ codex-statusline --sandbox read-only --ask-for-approval on-request
 
 The default launcher uses a fixed bottom pane matching the multi-line Claude
 Code status view. It shows the current model, routed account,
-repository and branch, context use, local tokens consumed, purchased credits,
+context use, local tokens consumed, purchased credits,
 permissions, and each registered Codex account's weekly quota and reset time.
 Codex does not expose a fixed token balance
 for subscription limits; the footer reports exact quota percentage remaining
@@ -37,7 +37,7 @@ and red, percentage-colored limit bars and account cells, and colored usage
 totals. Session limits appear when the account publishes a five-hour window;
 weekly resets use local dates and times. The account table shows five-hour and
 weekly windows, with banked resets only when present. Permissions sit below the
-table, and linked checkouts have a separate tree row.
+table.
 
 ## Scrolling and tmux
 
@@ -93,6 +93,9 @@ read the newest `~/.codex/state_N.sqlite` and rollout JSONL files locally; neith
 calls an API. Use `codex-watch --details` for expanded session details or
 `codex-statusline --json` for a machine-readable snapshot (renderer-only first flags
 dispatch to the renderer; anything else launches Codex). `codex-top` monitors existing sessions.
+
+The single-session JSON snapshot omits `repo`, `tree`, `branch` and `pull_request`.
+Use `codex-statusline --all --json` for repository, worktree and branch per session.
 
 ## Uninstall
 

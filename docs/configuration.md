@@ -11,13 +11,6 @@ Create `~/.claude/statusline.conf` (bash, sourced directly). Full annotated vers
 | `NARROW_THRESHOLD` | `60` | Terminal width below which `default` falls through to `narrow` |
 | `STATUSLINE_STABLE_HEIGHT` | `0` | Stop padding a multi-line render to the tallest it has been this session (default on: Claude Code never reclaims the rows a shorter status line leaves behind). The high-water mark per session and format lives in `~/.accounts/statusline-height/`; a mark last raised more than three days ago is pruned |
 
-## Branch display
-
-| Key | Example | Effect |
-|-----|---------|--------|
-| `BRANCH_PREFIX_STRIP` | `"you/"` | Strip a literal prefix off the displayed branch name |
-| `MAX_BRANCH` | `24` | Max visible branch chars before an ellipsis |
-
 ## Account labels and routing
 
 | Key | Example | Effect |

@@ -26,8 +26,6 @@
 ```
 model   Fable 5.ultracode
 account you@example.com
-repo    my-project feature/fix-the-thing (v1.2.0*)
-pr      #N Fix The Thing The Session Is Working On
 context ●●●●●●●○○○○○○○○ 49%
 session ●●●●●●●●●○○○○○○ 60.2%   resets 10:00pm PDT
 weekly  ●●●●○○○○○○○○○○○ 31.07%  resets jul 27, 12:00pm PDT
@@ -40,7 +38,7 @@ usage   today 5.57M · session 1.16M · lifetime 593.31M
 · Side        0%       —   100%     16%      2d
 ```
 
-The Claude Code status line shows the model, account, repository, pull request, context fill, rate-limit windows and token totals, one labeled row per fact. It is a single bash script whose only dependency is `jq`. The other components are optional and install separately.
+The Claude Code status line shows the model, account, context fill, rate-limit windows and token totals, one labeled row per fact. It is a single bash script whose only dependency is `jq`. The other components are optional and install separately.
 
 ## Install
 
@@ -56,7 +54,7 @@ Restart Claude Code afterwards. To read the installer before running it, downloa
 | Manual | Copy `bin/statusline.sh` to `~/.claude/statusline.sh` and point `statusLine` at it ([steps](docs/statusline.md#install)) |
 | Windows | Runs under Git Bash ([steps](docs/statusline.md#windows-git-bash)) |
 
-**Requirements:** [`jq`](https://jqlang.github.io/jq/) and a logged-in Claude Code. [`gh`](https://cli.github.com/) is optional and adds pull request badges.
+**Requirements:** [`jq`](https://jqlang.github.io/jq/) and a logged-in Claude Code.
 
 ## Components
 
@@ -104,7 +102,7 @@ Set `FORMAT=` in `~/.claude/statusline.conf`, or the `STATUSLINE_FORMAT` environ
 
 ## Codex status line
 
-`codex-statusline` launches Codex with a fixed bottom pane showing the model, routed account, repository, context, tokens, permissions and each Codex account's weekly quota. `codex-top` is a live view of every parent and subagent session. Both read local state only and call no API.
+`codex-statusline` launches Codex with a fixed bottom pane showing the model, routed account, context, tokens, permissions and each Codex account's weekly quota. `codex-top` is a live view of every parent and subagent session. Both read local state only and call no API.
 
 ```bash
 ./install-codex.sh
@@ -168,12 +166,12 @@ A menu bar app, a Raycast extension and a widget bridge read the files the statu
 Everything runs on your machine, and the project operates no server.
 
 - **Local files.** The tools read Claude Code's status blob, your session transcripts and your local credentials, and write caches and ledgers in your home directory. The status line's are listed in its [file table](docs/statusline.md#files).
-- **Network requests.** The Claude Code status line asks Anthropic's API for the logged-in account's usage and profile, and asks GitHub for pull request status through `gh`. The Codex tools call no API. `accounts move`, `accounts login --box` and remote boards connect over SSH to machines you name.
+- **Network requests.** The Claude Code status line asks Anthropic's API for the logged-in account's usage and profile, while the account poll uses `gh` to refresh the pull requests owned by named lanes. The Codex tools call no API. `accounts move`, `accounts login --box` and remote boards connect over SSH to machines you name.
 - **Agent Metrics.** It stores numerical metadata and opaque IDs, never prompts, transcript text, credentials or emails, and its dashboard binds to loopback only.
 
 ## How it works
 
-On each render the script parses the status blob with one `jq` call, resolves the account, updates the daily ledgers, reads the token-scan summary, builds the git and pull request segment from caches, and renders. Network refreshes run in the background.
+On each render the script parses the status blob with one `jq` call, resolves the account, updates the daily ledgers, reads the token-scan summary, and renders. Network refreshes run in the background.
 
 The step-by-step pipeline, cache lifetimes and file list are in [docs/statusline.md](docs/statusline.md#how-it-works). The token-scan engine, remote boards and unattended jobs are in [`bin/ARCHITECTURE.md`](bin/ARCHITECTURE.md).
 
@@ -181,7 +179,7 @@ The step-by-step pipeline, cache lifetimes and file list are in [docs/statusline
 
 | Document | Covers |
 |----------|--------|
-| [docs/statusline.md](docs/statusline.md) | Install, every row, pull request badges, the render pipeline, files written |
+| [docs/statusline.md](docs/statusline.md) | Install, every row, the render pipeline, files written |
 | [docs/formats.md](docs/formats.md) | Each render format |
 | [docs/configuration.md](docs/configuration.md) | Every setting |
 | [docs/codex.md](docs/codex.md) | The Codex footer, scrolling, native mode, permissions |

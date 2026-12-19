@@ -46,7 +46,7 @@ CONF
 
 render() {
     printf '{"model": {"display_name": "%s"}, "workspace": {"current_dir": "%s"}, "session_id": "%s"}' \
-        "${3:-Claude Test}" "$SANDBOX/proj" "$2" |
+        "${3:-Claude Test}" "${4:-$SANDBOX/proj}" "$2" |
         HOME="$1" PATH="$STUBS:$PATH" STATUSLINE_NOW="$NOW" "$SANDBOX/statusline.sh"
 }
 
@@ -130,6 +130,9 @@ for home in "$SANDBOX/short-baseline" "$SANDBOX/legacy"; do
         [[ "$overridden" == *$'\033]0;previous terminal — proj\007'* ]] ||
             fail "TTY owner override was ignored for ${home##*/} on $tty"
     done
+    trailing_slash=$(render "$home" slash-title 'Claude Test' "$SANDBOX/proj///")
+    [[ "$trailing_slash" == *$'\033]0;proj\007'* ]] ||
+        fail "a trailing slash erased the workspace title for ${home##*/}"
 done
 
 kitty_output=$(KITTY_WINDOW_ID=1 ITERM_SESSION_ID= STATUSLINE_FORMAT=iterm2 \

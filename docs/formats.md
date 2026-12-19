@@ -12,15 +12,19 @@ Just the `context` and `session` rows — the two numbers that actually gate you
 
 ## `narrow`: trimmed fallback for tight panels
 
-Same facts as `default` (model+effort, dir+branch, context, 5h, 7d+cost), trimmed hard: short labels, 5–8 char bars scaled to `COLS`, no reset timestamps or breakdowns. Auto-selected under `default` when the panel is narrow; can also be set explicitly.
+Same facts as `default` (model+effort, context, 5h, 7d+cost), trimmed hard: short labels, 5–8 char bars scaled to `COLS`, no reset timestamps or breakdowns. Auto-selected under `default` when the panel is narrow; can also be set explicitly.
 
 ## `sigil`: single dense line
 
+With a shared account snapshot, `sigil`, `sparkline`, `rprompt` and `iterm2` all show one line with model, effort, context and five-hour usage when available. The format-specific history and terminal integrations below apply to the legacy renderer.
+
+In the legacy renderer:
+
 ```
-◈ Opus 4.6 · $2.14 ($8.90/d) · ●●●○○ 60% · ⎇ feature-123✦↑1[PR✓] · 42% · 71%w
+◈ Opus 4.6 · $2.14 ($8.90/d) · ●●●○○ 60% · 42% · 71%w
 ```
 
-Width-adaptive: full detail (cost, daily aggregate, context, git, 5h rate, weekly) at ≥120 cols; drops the daily aggregate and weekly at ≥80; drops git detail to a bare branch name and rate to a bare percentage below 80. Good for tmux status bars or small terminals.
+Width-adaptive: shows cost, daily aggregate, context, 5h rate and weekly usage at 120 columns or more. At 80–119 columns it omits the daily aggregate and weekly usage. Below 80 columns it shows context and rate as bare percentages. Good for tmux status bars or small terminals.
 
 ## `sparkline`: default + trend history
 
@@ -55,5 +59,7 @@ Pushes structured data to iTerm2 via `OSC 1337;SetUserVar` or sets the Kitty win
 
 **iTerm2 setup:** Preferences → Profiles → Session → Status Bar → add "Interpolated String" components:
 
-`\(user.claude_model)` &middot; `\(user.claude_cost)` &middot; `\(user.claude_ctx)` &middot; `\(user.claude_git)` &middot; `\(user.claude_rate)`
+`\(user.claude_model)` &middot; `\(user.claude_cost)` &middot; `\(user.claude_ctx)` &middot; `\(user.claude_rate)`
+
+Remove the `\(user.claude_git)` component from an existing profile.
 

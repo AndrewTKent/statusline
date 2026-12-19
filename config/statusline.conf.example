@@ -11,17 +11,6 @@
 # multi-line render is padded to the tallest it has been this session. 0 turns it off.
 # STATUSLINE_STABLE_HEIGHT=1
 
-# ─── Branch display ────────────────────────────────────────────────────────
-# Long branch names overflow the status area on narrow terminals and hide
-# subsequent statusline rows. Tunable cap + optional prefix strip.
-
-# Strip a known prefix from branch names (e.g. "andrew/" or "feat/"). Leave
-# blank to disable. Applied literally (no regex).
-# BRANCH_PREFIX_STRIP="andrew/"
-
-# Max visible branch chars (including "/slug" and ellipsis). Default: 24.
-# MAX_BRANCH=24
-
 # ─── Account labels ────────────────────────────────────────────────────────
 # Map email patterns to short tag names (used by ledgers + statusline coloring).
 # Space-separated pairs. First match wins.
