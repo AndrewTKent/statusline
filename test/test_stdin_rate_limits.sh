@@ -3,7 +3,7 @@
 # render with no token and no network, win over an older polled cache, and a
 # failed usage poll (HTTP 429) must back off instead of re-polling every render.
 set -uo pipefail
-unset ACCOUNTS_ROUTED_LABEL ACCOUNTS_ROUTED_EMAIL ACCOUNTS_ROUTED_ORG_UUID ACCOUNTS_POLICY_SCOPE ACCOUNTS_ROUTER_STATE
+unset ACCOUNTS_ROUTED_LABEL ACCOUNTS_ROUTED_EMAIL ACCOUNTS_ROUTED_ORG_UUID ACCOUNTS_ROUTER_STATE
 unset STATUSLINE_STABLE_HEIGHT STATUSLINE_FORMAT FORMAT CLAUDE_CONFIG_DIR CLAUDE_CODE_OAUTH_TOKEN
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

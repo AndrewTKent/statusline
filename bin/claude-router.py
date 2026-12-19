@@ -411,7 +411,6 @@ def routed_environment(
     selected: dict,
     state_path: Path,
     args: list[str],
-    policy_scope: str = "global",
 ) -> dict[str, str]:
     env = os.environ.copy()
     for key in (
@@ -420,7 +419,6 @@ def routed_environment(
         "ACCOUNTS_ROUTED_LABEL",
         "ACCOUNTS_ROUTED_EMAIL",
         "ACCOUNTS_ROUTED_ORG_UUID",
-        "ACCOUNTS_POLICY_SCOPE",
         ULTRACODE_ENV,
     ):
         env.pop(key, None)
@@ -435,7 +433,6 @@ def routed_environment(
             "ACCOUNTS_ROUTED_LABEL": selected["label"],
             "ACCOUNTS_ROUTED_EMAIL": selected["email"],
             "ACCOUNTS_ROUTED_ORG_UUID": selected["org_uuid"],
-            "ACCOUNTS_POLICY_SCOPE": policy_scope,
             "ACCOUNTS_ROUTER_STATE": str(state_path),
         }
     )
@@ -993,18 +990,6 @@ def set_synchronized_output(enabled: bool) -> bool:
     return True
 
 
-def policy_scope_path(state_path: Path) -> Path:
-    return state_path.with_suffix(".policy")
-
-
-def write_policy_scope(state_path: Path, policy_scope: str) -> None:
-    # The child's statusline reads this over its launch-time ACCOUNTS_POLICY_SCOPE,
-    # so a pin that lands on the account already in use needs no restart.
-    path = policy_scope_path(state_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(policy_scope + "\n")
-
-
 def route_unchanged(
     selected: dict,
     next_profile: dict,
@@ -1266,13 +1251,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
                 applied_mode_generation = waiting_mode_generation
             state_path.unlink(missing_ok=True)
             seed_router_state(state_path, handoff_times, session_id, cwd)
-            write_policy_scope(state_path, mode.get("policy_scope", "global"))
-            env = routed_environment(
-                selected,
-                state_path,
-                launch_args,
-                mode.get("policy_scope", "global"),
-            )
+            env = routed_environment(selected, state_path, launch_args)
             accounts.upsert_session_lease(
                 router_pid,
                 session_id,
@@ -1489,9 +1468,6 @@ def run_supervised(binary: str, args: list[str]) -> int:
                             user_pinned_model = None
                         elif user_pinned_model is not None:
                             applied_mode_generation = mode_generation
-                            write_policy_scope(
-                                state_path, mode.get("policy_scope", "global")
-                            )
                             continue
                         next_profile = accounts.select_profile(
                             require_fable=True,
@@ -1528,9 +1504,6 @@ def run_supervised(binary: str, args: list[str]) -> int:
                             in_process_fallback,
                         ):
                             applied_mode_generation = mode_generation
-                            write_policy_scope(
-                                state_path, mode.get("policy_scope", "global")
-                            )
                             continue
                     elif mode_changed and mode.get("mode") in ("auto", "set"):
                         next_model = model_override or current_model
@@ -1561,9 +1534,6 @@ def run_supervised(binary: str, args: list[str]) -> int:
                             next_override,
                         ):
                             applied_mode_generation = mode_generation
-                            write_policy_scope(
-                                state_path, mode.get("policy_scope", "global")
-                            )
                             continue
                     elif (
                         mode.get("mode") == "fable"
@@ -1843,7 +1813,6 @@ def run_supervised(binary: str, args: list[str]) -> int:
     finally:
         accounts.remove_session_lease(router_pid)
         state_path.unlink(missing_ok=True)
-        policy_scope_path(state_path).unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:

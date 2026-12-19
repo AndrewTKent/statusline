@@ -17,7 +17,7 @@ Same facts as `default` (model+effort, dir+branch, context, 5h, 7d+cost), trimme
 ## `sigil`: single dense line
 
 ```
-◈ Opus 4.6 · $2.14 ($8.90/d) · ●●●○○ 60% · ⎇ feature-123✦↑1[PR✓] · 42%⏱24:12 · 71%w
+◈ Opus 4.6 · $2.14 ($8.90/d) · ●●●○○ 60% · ⎇ feature-123✦↑1[PR✓] · 42% · 71%w
 ```
 
 Width-adaptive: full detail (cost, daily aggregate, context, git, 5h rate, weekly) at ≥120 cols; drops the daily aggregate and weekly at ≥80; drops git detail to a bare branch name and rate to a bare percentage below 80. Good for tmux status bars or small terminals.
@@ -55,5 +55,5 @@ Pushes structured data to iTerm2 via `OSC 1337;SetUserVar` or sets the Kitty win
 
 **iTerm2 setup:** Preferences → Profiles → Session → Status Bar → add "Interpolated String" components:
 
-`\(user.claude_model)` &middot; `\(user.claude_cost)` &middot; `\(user.claude_ctx)` &middot; `\(user.claude_git)` &middot; `\(user.claude_rate)` &middot; `\(user.claude_timer)`
+`\(user.claude_model)` &middot; `\(user.claude_cost)` &middot; `\(user.claude_ctx)` &middot; `\(user.claude_git)` &middot; `\(user.claude_rate)`
 

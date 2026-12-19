@@ -1,6 +1,6 @@
 #!/bin/bash
-# With ACCOUNTS_PINS=0 the status line shows a stored set, and a launch's
-# ACCOUNTS_PIN, the way the router reads them: as auto.
+# The default status line has no session time row, and its account row names
+# only the account: a stored pin, a launch pin and pins off leave it as is.
 set -u
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,9 +25,12 @@ render() {  # $1: statusline.conf contents, $2: ACCOUNTS_PIN
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-case "$(render "" "")" in *"set b pending"*) : ;; *) fail "the stored set is not shown with pins on" ;; esac
-case "$(render "ACCOUNTS_PINS=0" "")" in *"set b"*) fail "a stored set is shown with pins off" ;; *"· auto"*) : ;; *) fail "pins off does not show auto" ;; esac
-case "$(render "" "b")" in *"pin b bypassed"*) : ;; *) fail "the launch pin is not shown with pins on" ;; esac
-case "$(render "ACCOUNTS_PINS=0" "b")" in *"pin b"*) fail "a launch pin is shown with pins off" ;; *"· auto"*) : ;; *) fail "pins off with a launch pin does not show auto" ;; esac
+case "$(render "" "")" in *$'\ntime '*) fail "a session time row rendered" ;; esac
 
-echo "OK test_pins_off_render"
+for case_args in "|" "|b" "ACCOUNTS_PINS=0|b"; do
+    account_row=$(render "${case_args%%|*}" "${case_args#*|}" | grep '^account ')
+    [ "$account_row" = "account a@example.com · a" ] ||
+        fail "account row is '$account_row' with conf '${case_args%%|*}' and launch pin '${case_args#*|}'"
+done
+
+echo "OK test_account_row_render"

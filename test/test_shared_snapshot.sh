@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # A supervised session exports the routed account; the renders below must not inherit it.
-unset ACCOUNTS_ROUTED_LABEL ACCOUNTS_ROUTED_EMAIL ACCOUNTS_ROUTED_ORG_UUID ACCOUNTS_POLICY_SCOPE ACCOUNTS_ROUTER_STATE
+unset ACCOUNTS_ROUTED_LABEL ACCOUNTS_ROUTED_EMAIL ACCOUNTS_ROUTED_ORG_UUID ACCOUNTS_ROUTER_STATE
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SANDBOX=$(mktemp -d)
@@ -133,7 +133,7 @@ EOF
 
 run_statusline() {
     HOME="$TEST_HOME" PATH="$STUBS:$PATH" SHARED_TEST_VIOLATIONS="$VIOLATIONS" \
-        ACCOUNTS_ROUTED_LABEL="${1:-work}" ACCOUNTS_POLICY_SCOPE="${2:-global}" \
+        ACCOUNTS_ROUTED_LABEL="${1:-work}" \
         "$SANDBOX/statusline.sh" < "$SANDBOX/input.json"
 }
 
@@ -157,6 +157,8 @@ lapsed_line=$(printf '%s\n' "$plain_output" | grep 'Lapsed' || true)
     exit 1
 }
 [[ "$plain_output" == *$'model   Claude Test · high\n'* ]] || { printf 'model and effort are jammed together\n' >&2; exit 1; }
+[[ "$plain_output" != *$'\ntime '* ]] || { printf 'a session time row rendered:\n%s\n' "$plain_output" >&2; exit 1; }
+[[ "$plain_output" == *$'\naccount work\n'* ]] || { printf 'the account row carries more than the account:\n%s\n' "$plain_output" >&2; exit 1; }
 [[ "$plain_output" == *$'repo    project\ntree    ⌥ metrics-pane\nbranch  feature/agent-metrics-w…\npr      #9 Cached local PR\n'* ]] || {
     printf 'checkout identity is not split into readable rows\n' >&2
     exit 1
@@ -229,7 +231,7 @@ write_board_meta() {
 }
 render_with_boards() {
     HOME="$TEST_HOME" PATH="$STUBS:$PATH" SHARED_TEST_VIOLATIONS="$VIOLATIONS" \
-        ACCOUNTS_ROUTED_LABEL=work ACCOUNTS_POLICY_SCOPE=global \
+        ACCOUNTS_ROUTED_LABEL=work \
         REMOTE_BOARDS_DIR="${1:-$REMOTE_ROOT_DIR}" \
         "$SANDBOX/statusline.sh" < "$SANDBOX/input.json" | { if [ -n "${KEEP_COLORS:-}" ]; then cat; else sed $'s/\033\\[[0-9;]*m//g'; fi; }
 }
@@ -576,7 +578,7 @@ wide_first_line="${wide_plain%%$'\n'*}"
 [[ "${#wide_first_line}" -eq 97 ]] || { printf 'shared renderer did not claim the usable panel width\n' >&2; exit 1; }
 wide_prefix="${wide_first_line%%model*}"
 [[ -n "$wide_prefix" ]] || { printf 'shared renderer left the status block against the margin\n' >&2; exit 1; }
-[[ "$wide_plain" == *$'\n'"${wide_prefix}time"* ]] || { printf 'shared renderer did not center rows as one block\n' >&2; exit 1; }
+[[ "$wide_plain" == *$'\n'"${wide_prefix}account"* ]] || { printf 'shared renderer did not center rows as one block\n' >&2; exit 1; }
 narrow_output=$(MAX_COLS=20 run_statusline work)
 narrow_plain=$(printf '%s' "$narrow_output" | sed $'s/\033\\[[0-9;]*m//g')
 narrow_first_line="${narrow_plain%%$'\n'*}"
@@ -586,20 +588,13 @@ compact_output=$(STATUSLINE_FORMAT=sigil run_statusline work)
     printf 'compact renderer hid worktree or PR identity\n' >&2
     exit 1
 }
-pane_output=$(run_statusline work pane)
-[[ "$pane_output" == *"pane pinned"* ]] || { printf 'pane policy scope not shown\n' >&2; exit 1; }
 router_state="$TEST_TMP/account-router-parent-$$/state.json"
-rm -rf "$(dirname "$router_state")"
-mkdir -p "$(dirname "$router_state")"
-printf 'global\n' > "${router_state%.json}.policy"
-sidecar_output=$(ACCOUNTS_ROUTER_STATE="$router_state" run_statusline work pane)
-[[ "$sidecar_output" != *"pane pinned"* ]] || { printf 'router policy sidecar did not override the launch-time scope\n' >&2; exit 1; }
 rm -rf "$(dirname "$router_state")"
 jq '.session_id = "session-test"' "$SANDBOX/input.json" > "$SANDBOX/router-input.json"
 mkdir -p "$(dirname "$router_state")"
 printf '{"handoffs": 25, "handoff_times": [1000, 2000]}\n' > "$router_state"
 HOME="$TEST_HOME" PATH="$STUBS:$PATH" SHARED_TEST_VIOLATIONS="$VIOLATIONS" \
-    ACCOUNTS_ROUTED_LABEL=work ACCOUNTS_POLICY_SCOPE=global \
+    ACCOUNTS_ROUTED_LABEL=work \
     ACCOUNTS_ROUTER_STATE="$router_state" \
     "$SANDBOX/statusline.sh" < "$SANDBOX/router-input.json" >/dev/null
 jq -e '.session_id == "session-test" and .label == "work" and .handoffs == 25 and .handoff_times == [1000, 2000]' "$router_state" >/dev/null \

@@ -25,7 +25,6 @@
 
 ```
 model   Fable 5.ultracode
-time    ⏱ 2:29:20
 account you@example.com
 repo    my-project feature/fix-the-thing (v1.2.0*)
 pr      #N Fix The Thing The Session Is Working On
@@ -41,7 +40,7 @@ usage   today 5.57M · session 1.16M · lifetime 593.31M
 · Side        0%       —   100%     16%      2d
 ```
 
-The Claude Code status line shows the model, session time, account, repository, pull request, context fill, rate-limit windows and token totals, one labeled row per fact. It is a single bash script whose only dependency is `jq`. The other components are optional and install separately.
+The Claude Code status line shows the model, account, repository, pull request, context fill, rate-limit windows and token totals, one labeled row per fact. It is a single bash script whose only dependency is `jq`. The other components are optional and install separately.
 
 ## Install
 
@@ -105,7 +104,7 @@ Set `FORMAT=` in `~/.claude/statusline.conf`, or the `STATUSLINE_FORMAT` environ
 
 ## Codex status line
 
-`codex-statusline` launches Codex with a fixed bottom pane showing the model, elapsed time, routed account, repository, context, tokens, permissions and each Codex account's weekly quota. `codex-top` is a live view of every parent and subagent session. Both read local state only and call no API.
+`codex-statusline` launches Codex with a fixed bottom pane showing the model, routed account, repository, context, tokens, permissions and each Codex account's weekly quota. `codex-top` is a live view of every parent and subagent session. Both read local state only and call no API.
 
 ```bash
 ./install-codex.sh

@@ -46,8 +46,7 @@ Rate limits come straight from Claude Code's status blob (`rate_limits`), so the
 |-----|-----------|----------------|
 | `name` | a custom name is set with `/rename` or `claude --name` | The session name; AI-generated titles do not count |
 | `model` | always | Model + effort (`.low`/`.medium`/`.high`/`.xhigh`/`.max`/`.ultracode`; shared snapshot mode writes `· low` and so on) + `⚡fast` when Settings' fast mode is on |
-| `time` | session duration available | Wall-clock (`⏱ 24:12`); adds `idle Nm` after 30s with no user turn |
-| `account` | account resolved | Tag from `ACCOUNT_LABELS`, colored per `LABEL_COLORS` |
+| `account` | account resolved | The account's email, colored per `LABEL_COLORS`, then `· <label>` (its `ACCOUNT_LABELS` tag or routed label); shared snapshot mode shows the routed label alone |
 | `repo` | always | Primary repository name |
 | `tree` | the checkout is a linked worktree | Worktree name |
 | `branch` | the checkout is in Git | Branch, dirty `*`, and `↑`/`↓` divergence |

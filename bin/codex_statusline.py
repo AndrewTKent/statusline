@@ -3724,7 +3724,6 @@ def codex_account_board(current_account: str) -> dict[str, Any]:
     rows.sort(key=lambda row: (row["label"] != current_label, row["label"]))
     return {
         "current_label": current_label,
-        "mode": str(mode.get("mode") or "auto"),
         "selected": selected,
         "rows": rows,
         "remote": remote_codex_boards(),
@@ -3943,7 +3942,6 @@ def render_default(data: dict[str, Any], width: int, p: Palette) -> str:
     lines = [
         "─" * min(width, 120),
         f"        model   {' '.join(model_bits)}",
-        f"        time    {format_duration(data['session_age_seconds'])} active · idle {format_duration(data['idle_seconds'])}",
         f"        account {data['account']}",
         f"        repo    {data['repo']} ({data['branch']})",
     ]
@@ -3995,7 +3993,7 @@ def render_sigil(data: dict[str, Any], p: Palette) -> str:
     return (
         f"◈ {data['model_display']}{effort} · {data['repo']} ({data['branch']}) · "
         f"{bar} {format_pct(pct)} {short_limit_label} · context {context} · session {format_tokens(usage['session_total'])} · "
-        f"tools {activity['active_tools']} · ⏱ {format_duration(data['session_age_seconds'])}"
+        f"tools {activity['active_tools']}"
     )
 
 
@@ -4037,22 +4035,15 @@ def render_footer(data: dict[str, Any], width: int, p: Palette, max_rows: int | 
         styled = style(clipped) if style else solid(p.white)(clipped)
         return f"  {p.white}{label:<7}{p.reset} {styled}"
 
-    route_mode = account_board.get("mode", "auto")
     account_label_text = account_board.get("current_label") or data["account"]
-    elapsed = max(0, data["session_age_seconds"])
-    hours, remainder = divmod(elapsed, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    elapsed_text = f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
     lines = [
         row("model", f"{data['model_display']}{effort}", model_style),
-        row("time", f"⏱ {elapsed_text}"),
-        footer_spans([(p.white, "  account "), (p.orange, account_label_text),
-                      (p.dim, f" · {route_mode}")], width, p),
+        row("account", account_label_text, solid(p.orange)),
         row("repo", data["repo"], solid(p.cyan)),
-        row("branch", data["branch"], solid(p.orange if "*" in data["branch"] else p.green)),
     ]
     if data.get("tree"):
-        lines.insert(4, row("tree", f"⌥ {data['tree']}", solid(p.magenta)))
+        lines.append(row("tree", f"⌥ {data['tree']}", solid(p.magenta)))
+    lines.append(row("branch", data["branch"], solid(p.orange if "*" in data["branch"] else p.green)))
     if usage["context_window"] > 0:
         pct = min(100.0, max(0.0, usage["context_used"] * 100.0 / usage["context_window"]))
         color = p.red if pct >= 85 else p.yellow if pct > 70 else p.green if pct >= 30 else p.blue
