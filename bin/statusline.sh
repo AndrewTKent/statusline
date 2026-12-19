@@ -132,24 +132,6 @@ fmt_pct() {
     }'
 }
 
-# secs_since_last_user SID CWD — seconds since the last user-role message in the
-# session JSONL. Bounded tail scan (last 200 lines). Empty if no match.
-secs_since_last_user() {
-    local sid="$1" cwd="$2"
-    [ -z "$sid" ] || [ -z "$cwd" ] && return
-    local project_dir
-    project_dir=$(echo "$cwd" | tr '/' '-')
-    local session_file="$HOME/.claude/projects/${project_dir}/${sid}.jsonl"
-    [ -f "$session_file" ] || return
-    local ts
-    ts=$(tail -n 200 "$session_file" 2>/dev/null | grep '"type":"user"' | tail -1 | jq -r '.timestamp // empty' 2>/dev/null)
-    [ -z "$ts" ] && return
-    local ts_epoch
-    ts_epoch=$(iso_to_epoch "$ts")
-    [ -z "$ts_epoch" ] && return
-    echo $(( $(date +%s) - ts_epoch ))
-}
-
 # Live topic for the tab title: the freshest substantive user message in this
 # session's transcript. Claude Code's own session_name is generated once at
 # session start and never refreshed, so a long session's title goes stale.
@@ -858,13 +840,12 @@ format_reset_time() {
 
 # ── Parse JSON (single jq call for performance) ────────
 if [ "${SHARED_ACCOUNT_SNAPSHOT:-0}" = "1" ]; then
-    MODEL="unknown" COST=0 DURATION_MS=0 CONTEXT_PCT=0 CWD=""
+    MODEL="unknown" COST=0 CONTEXT_PCT=0 CWD=""
     INPUT_TOKENS=0 OUTPUT_TOKENS=0 SESSION_ID="" EFFORT_VAL="" TRANSCRIPT_PATH=""
 else
     eval "$(jq -r '
     "MODEL=" + (.model.display_name // "unknown" | @sh),
     "COST=" + (.cost.total_cost_usd // 0 | tostring | @sh),
-    "DURATION_MS=" + (.cost.total_duration_ms // 0 | tostring | @sh),
     "CONTEXT_PCT=" + (.context_window.used_percentage // 0 | tostring | @sh),
     "LINES_ADDED=" + (.cost.total_lines_added // 0 | tostring | @sh),
     "LINES_REMOVED=" + (.cost.total_lines_removed // 0 | tostring | @sh),
@@ -1391,7 +1372,7 @@ render_shared_account_snapshot() {
 
     local routed_label="${ACCOUNTS_ROUTED_LABEL:-}" now_epoch snapshot_max_age
     local snapshot_age_source=0 snapshot_has_error=false snapshot_stale=true current_exists=false
-    local mode_value="" mode_label="" five_pct="" five_reset="" five_stale=true five_pending=false
+    local five_pct="" five_reset="" five_stale=true five_pending=false
     local seven_pct="" seven_reset="" seven_stale=true seven_pending=false
     local scoped_kind="" scoped_label="" scoped_pct="" scoped_reset="" scoped_stale=true scoped_pending=false
     local shared_rows=""
@@ -1407,7 +1388,6 @@ render_shared_account_snapshot() {
             (($account.scoped // [] | map(select((.label // "" | ascii_downcase) == "fable")) | first) // {}) as $scoped |
             "MODEL=" + ($status.model.display_name // "unknown" | @sh),
             "COST=" + ($status.cost.total_cost_usd // 0 | tostring | @sh),
-            "DURATION_MS=" + ($status.cost.total_duration_ms // 0 | tostring | @sh),
             "CONTEXT_PCT=" + ($status.context_window.used_percentage // 0 | tostring | @sh),
             "CWD=" + ($status.workspace.current_dir // "" | @sh),
             "INPUT_TOKENS=" + ($status.context_window.total_input_tokens // 0 | tostring | @sh),
@@ -1417,8 +1397,6 @@ render_shared_account_snapshot() {
             "EFFORT_VAL=" + ($status.effort.level // $status.effort_level // "" | @sh),
             "snapshot_age_source=" + (((.health.last_success_at // .generated_at // 0) | tonumber? // 0 | floor) | tostring | @sh),
             "snapshot_has_error=" + ((.health.error != null) | tostring | @sh),
-            "mode_value=" + ((.mode.mode // "") | @sh),
-            "mode_label=" + ((.mode.label // "") | @sh),
             "current_exists=" + (($account != null) | tostring | @sh),
             "five_pct=" + (($account.five_hour.used_pct // "") | tostring | @sh),
             "five_reset=" + (($account.five_hour.resets_at // "") | @sh),
@@ -1464,7 +1442,6 @@ render_shared_account_snapshot() {
         eval "$(jq -r '
             "MODEL=" + (.model.display_name // "unknown" | @sh),
             "COST=" + (.cost.total_cost_usd // 0 | tostring | @sh),
-            "DURATION_MS=" + (.cost.total_duration_ms // 0 | tostring | @sh),
             "CONTEXT_PCT=" + (.context_window.used_percentage // 0 | tostring | @sh),
             "CWD=" + (.workspace.current_dir // "" | @sh),
             "INPUT_TOKENS=" + (.context_window.total_input_tokens // 0 | tostring | @sh),
@@ -1485,7 +1462,7 @@ render_shared_account_snapshot() {
         *) EFFORT="" ;;
     esac
 
-    local current_label="unknown" account_identity="unknown" account_suffix=""
+    local current_label="unknown" account_suffix=""
     if [ "$current_exists" = "true" ] && [ -n "$routed_label" ]; then
         current_label="$routed_label"
     else
@@ -1495,30 +1472,6 @@ render_shared_account_snapshot() {
         account_suffix=" ~ stale"
     fi
     [ "$snapshot_has_error" = "true" ] && account_suffix+=" · snapshot error"
-    account_identity="$current_label"
-
-    local route_suffix="" policy_scope="${ACCOUNTS_POLICY_SCOPE:-global}"
-    # The router rewrites this file on a pin that lands on the current account, without a relaunch.
-    if [ -n "${ACCOUNTS_ROUTER_STATE:-}" ] && [ -s "${ACCOUNTS_ROUTER_STATE%.json}.policy" ]; then
-        read -r policy_scope < "${ACCOUNTS_ROUTER_STATE%.json}.policy"
-    fi
-    if [ "$current_exists" = "true" ]; then
-        [ "$account_identity" != "$current_label" ] && route_suffix=" · ${current_label}"
-        if [ "$policy_scope" = "pane" ]; then
-            route_suffix+=" · pane pinned"
-        else
-            case "$mode_value" in
-                auto|fable) route_suffix+=" · ${mode_value}" ;;
-                set)
-                    if [ -n "$mode_label" ] && [ "$mode_label" != "$current_label" ]; then
-                    route_suffix+=" · set ${mode_label} pending"
-                    else
-                        route_suffix+=" · pinned"
-                    fi
-                    ;;
-            esac
-        fi
-    fi
 
     local repo_cwd dir_name branch="" branch_name="" dirty="" repo_text="" tree_text="" branch_text=""
     local git_line git_state="" git_root=""
@@ -1631,15 +1584,7 @@ render_shared_account_snapshot() {
         unsup_badge=" ${red}UNSUPERVISED${reset}"
     fi
     _shared_emit "${white}%-7s${reset} %b" "model" "${blue}${MODEL}${reset}${EFFORT}${unsup_badge}"
-    if [ "$DURATION_MS" -gt 0 ] 2>/dev/null; then
-        local elapsed_seconds=$(( DURATION_MS / 1000 ))
-        if [ "$elapsed_seconds" -ge 3600 ]; then
-            _shared_emit "${white}%-7s${reset} ${dim}⏱${reset} %d:%02d:%02d" "time" "$(( elapsed_seconds / 3600 ))" "$(( (elapsed_seconds % 3600) / 60 ))" "$(( elapsed_seconds % 60 ))"
-        else
-            _shared_emit "${white}%-7s${reset} ${dim}⏱${reset} %d:%02d" "time" "$(( elapsed_seconds / 60 ))" "$(( elapsed_seconds % 60 ))"
-        fi
-    fi
-    _shared_emit "${white}%-7s${reset} %b" "account" "${orange}${account_identity}${reset}${dim}${account_suffix}${route_suffix}${reset}"
+    _shared_emit "${white}%-7s${reset} %b" "account" "${orange}${current_label}${reset}${dim}${account_suffix}${reset}"
     _shared_emit "${white}%-7s${reset} %b" "repo" "${cyan}${repo_text}${reset}"
     [ -n "$tree_text" ] && _shared_emit "${white}%-7s${reset} %b" "tree" "${magenta}${tree_text}${reset}"
     [ -n "$branch_text" ] && _shared_emit "${white}%-7s${reset} %b" "branch" "${green}${branch_text}${reset}"
@@ -2027,25 +1972,12 @@ DAILY_FMT=$(printf "%.2f" "$DAILY_COST")
 # ── Token challenge tracker (reads token-scan-cache.json) ─────
 TOKEN_DISPLAY=""
 
-IDLE_DISPLAY=""
 if [ -n "$SESSION_ID" ]; then
     # total_input_tokens already includes cache reads (Anthropic API contract).
     # current_usage.cache_* are per-window, not cumulative — mixing them in
     # made SESSION_TOKENS non-monotonic and caused negative session deltas.
     SESSION_TOKENS=$((INPUT_TOKENS + OUTPUT_TOKENS))
     get_subagent_tokens "$SESSION_ID" "$CWD"
-
-    # Time since last user message — signals how long the current turn has been running.
-    # Only show when idle > 30s, to avoid flicker during fast back-and-forth.
-    _idle_s=$(secs_since_last_user "$SESSION_ID" "$CWD")
-    if [ -n "$_idle_s" ] && [ "$_idle_s" -gt 30 ] 2>/dev/null; then
-        _idle_m=$(( _idle_s / 60 ))
-        if [ "$_idle_s" -lt 60 ]; then
-            IDLE_DISPLAY=" ${dim}idle ${_idle_s}s${reset}"
-        else
-            IDLE_DISPLAY=" ${dim}idle $(fmt_duration_m "$_idle_m")${reset}"
-        fi
-    fi
 
     # Two separate displays:
     #   TOKEN_DISPLAY      — all-time work/personal ratio (100% bar, no goal)
@@ -2209,20 +2141,6 @@ fi
 
 # ── Cost ────────────────────────────────────────────────
 COST_FMT=$(printf "%.2f" "$COST")
-
-# ── Session timer ───────────────────────────────────────
-SESSION_TIME=""
-if [ "$DURATION_MS" -gt 0 ] 2>/dev/null; then
-    TOTAL_SECS=$((DURATION_MS / 1000))
-    H=$((TOTAL_SECS / 3600))
-    M=$(((TOTAL_SECS % 3600) / 60))
-    S=$((TOTAL_SECS % 60))
-    if [ "$H" -gt 0 ]; then
-        SESSION_TIME=$(printf "%d:%02d:%02d" $H $M $S)
-    else
-        SESSION_TIME=$(printf "%d:%02d" $M $S)
-    fi
-fi
 
 # ── Context % with visual bar ──────────────────────────
 CONTEXT_INT=$(printf "%.0f" "$CONTEXT_PCT")
@@ -3747,37 +3665,10 @@ fi
 # Write raw JSON sidecar for external consumers (menu bar app, widgets)
 [ -n "$input" ] && echo "$input" > /tmp/claude/statusline-raw.json
 
-# ── Routed account + launch mode ─────────────────────────
-ROUTE_MODE_SUFFIX=""
-_mode_file="$HOME/.accounts/mode.json"
+# ── Routed account label ─────────────────────────────────
+ACCOUNT_ROUTED_SUFFIX=""
 _routed_label="${ACCT_TAG:-${ACCOUNTS_ROUTED_LABEL:-}}"
-if [ -n "$_routed_label" ]; then
-    _rlabel=""
-    ROUTE_MODE_SUFFIX=" ${dim}· ${_routed_label}${reset}"
-    if [ -n "${ACCOUNTS_PIN:-}" ] && [ "${ACCOUNTS_PINS:-}" != 0 ]; then
-        if [ "$ACCOUNTS_PIN" != "$_routed_label" ]; then
-            _rlabel="pin ${ACCOUNTS_PIN} bypassed"
-        else
-            _rlabel="pinned"
-        fi
-    elif [ -f "$_mode_file" ]; then
-        IFS=$'\t' read -r _rmode _pin_target < <(read_route_mode)
-        case "$_rmode" in
-            fable) _rlabel="fable" ;;
-            auto)  _rlabel="auto" ;;
-            set)
-                if [ -n "$_pin_target" ] && [ "$_pin_target" != "$_routed_label" ]; then
-                    _rlabel="set ${_pin_target} pending"
-                else
-                    _rlabel="pinned"
-                fi
-                ;;
-        esac
-    fi
-    if [ -n "$_rlabel" ]; then
-        ROUTE_MODE_SUFFIX+=" ${dim}· ${_rlabel}${reset}"
-    fi
-fi
+[ -n "$_routed_label" ] && ACCOUNT_ROUTED_SUFFIX=" ${dim}· ${_routed_label}${reset}"
 
 # The router exports ACCOUNTS_ROUTER_STATE into sessions it launches; absence
 # on a router-equipped machine = no supervisor owns this session.
@@ -3805,10 +3696,8 @@ render_default() {
     [ -n "$SESSION_NAME" ] && \
         printf "${white}%-7s${reset} %b\n" "name"    "${white}${SESSION_NAME}${reset}"
     printf "${white}%-7s${reset} %b\n" "model"   "${blue}${MODEL}${reset}${EFFORT}${FAST_MODE}${UNSUP_BADGE:+ ${UNSUP_BADGE}}"
-    [ -n "$SESSION_TIME" ] && \
-        printf "${white}%-7s${reset} %b\n" "time"    "${dim}⏱${reset} ${white}${SESSION_TIME}${reset}${IDLE_DISPLAY}"
     [ -n "$ACCT_EMAIL" ] && \
-        printf "${white}%-7s${reset} %b\n" "account" "${ACCOUNT_LABEL}${ROUTE_MODE_SUFFIX}"
+        printf "${white}%-7s${reset} %b\n" "account" "${ACCOUNT_LABEL}${ACCOUNT_ROUTED_SUFFIX}"
     REPO_LABEL="${cyan}${DIR_NAME}${reset}"
     if [ -n "$BRANCH" ]; then
         if $IN_WORKTREE; then
@@ -3954,7 +3843,6 @@ render_sigil() {
         local fh_color
         fh_color=$(color_for_pct "$five_hour_pct")
         rate_seg="${fh_color}${five_hour_pct}%${reset}"
-        [ -n "$SESSION_TIME" ] && rate_seg+="${dim}⏱${reset}${white}${SESSION_TIME}${reset}"
     fi
 
     # Weekly segment
@@ -4164,7 +4052,6 @@ render_iterm2() {
         }
         emit_iterm2_var "claude_git" "$git_val"
         emit_iterm2_var "claude_rate" "${five_hour_pct:-0}% / ${seven_day_pct:-0}%"
-        emit_iterm2_var "claude_timer" "${SESSION_TIME:-0:00}"
 
     elif [ -n "$KITTY_WINDOW_ID" ]; then
         # Set window title to a plain-text sigil line

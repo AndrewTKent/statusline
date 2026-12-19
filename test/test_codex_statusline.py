@@ -3208,7 +3208,7 @@ class CodexStatuslineTest(unittest.TestCase):
             "tokens": {"today": 0, "week": 0, "lifetime": 0},
             "usage": {"context_window": 1000, "context_used": 0, "session_total": 0, "rate_limits": {}},
         }
-        board = {"current_label": "andrew", "mode": "auto", "selected": "", "rows": [], "remote": [
+        board = {"current_label": "andrew", "selected": "", "rows": [], "remote": [
             {"board": "workstation-1", "stopped": False, "age_s": 60, "fresh": True,
              "rows": [{"label": "personal", "weekly": {"used_percent": 13.0, "resets_at": 1_900_604_800}}]},
             {"board": "devbox", "stopped": True, "age_s": 0, "fresh": False, "rows": []},
@@ -3235,6 +3235,7 @@ class CodexStatuslineTest(unittest.TestCase):
             "session_age_seconds": 180,
             "account": "andrew@example.com",
             "repo": "statusline",
+            "tree": "codex-top",
             "branch": "feat/codex-top",
             "pull_request": None,
             "context_window": 1000,
@@ -3268,7 +3269,6 @@ class CodexStatuslineTest(unittest.TestCase):
         }
         board = {
             "current_label": "andrew",
-            "mode": "auto",
             "selected": "personal",
             "rows": [
                 {
@@ -3288,10 +3288,9 @@ class CodexStatuslineTest(unittest.TestCase):
             rendered = codex_statusline.render_footer(data, 80, codex_statusline.Palette(False))
 
         self.assertIn("model   GPT-5.6 · max", rendered)
-        self.assertIn("time    ⏱ 3:00", rendered)
         self.assertNotIn("session ●", rendered)
         self.assertTrue(rendered.splitlines()[-2].startswith("  ⏵⏵"))
-        self.assertIn("account andrew · auto", rendered)
+        self.assertIn("  account andrew\n", rendered)
         self.assertNotIn("→", rendered)
         self.assertIn("repo    statusline", rendered)
         self.assertIn("branch  feat/codex-top", rendered)
@@ -3338,9 +3337,9 @@ class CodexStatuslineTest(unittest.TestCase):
         self.assertEqual(lines[-1], "◯ release-train review-local 0/1 agents done · 15m")
         expected_labels = [
             "model",
-            "time",
             "account",
             "repo",
+            "tree",
             "branch",
             "context",
             "weekly",
@@ -3395,8 +3394,7 @@ class CodexStatuslineTest(unittest.TestCase):
             colored,
         )
         self.assertIn(
-            f"{palette.white}  account {palette.reset}"
-            f"{palette.orange}andrew{palette.reset}{palette.dim} · auto{palette.reset}",
+            f"  {palette.white}{'account':<7}{palette.reset} {palette.orange}andrew{palette.reset}\n",
             colored,
         )
 
@@ -3479,7 +3477,6 @@ class CodexStatuslineTest(unittest.TestCase):
         self.assertEqual(weekly_line, f"  weekly  ●●●●●●●●●●●●●●○ 96%     resets {reset_text}")
         self.assertNotIn("5-hour", rendered)
         lines = rendered.splitlines()
-        self.assertEqual(len(lines), 9)
         self.assertIn("  usage   today 0 · session 0 · lifetime 0", lines)
 
         data.update(
@@ -3558,7 +3555,6 @@ class CodexStatuslineTest(unittest.TestCase):
                 board = codex_statusline.codex_account_board("dev@example.invalid")
 
         self.assertEqual(board["current_label"], "work")
-        self.assertEqual(board["mode"], "auto")
         self.assertEqual(board["selected"], "personal")
         self.assertEqual(board["rows"][0]["label"], "work")
         self.assertEqual(board["rows"][0]["weekly"]["used_percent"], 40)

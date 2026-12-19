@@ -2265,78 +2265,6 @@ def test_statusline_tracks_effort_transitions_in_router_state(tmp_path, monkeypa
         state_path.unlink(missing_ok=True)
 
 
-def test_statusline_says_when_a_forced_target_is_pending(tmp_path):
-    home = tmp_path / "home"
-    (home / ".claude").mkdir(parents=True)
-    (home / ".claude" / "statusline.conf").write_text("MAX_COLS=200\n")
-    (home / ".accounts").mkdir()
-    (home / ".accounts" / "mode.json").write_text(
-        '{"mode":"set","label":"preferred"}'
-    )
-    project = tmp_path / "project"
-    project.mkdir()
-    profile = home / ".accounts" / "profiles" / "safe"
-    profile.mkdir(parents=True)
-    fixture = json.loads((REPO / "test" / "fixtures" / "input.json").read_text())
-    fixture["workspace"]["current_dir"] = str(project)
-    env = os.environ.copy()
-    env.update(
-        {
-            "HOME": str(home),
-            "TZ": "America/Los_Angeles",
-            "CLAUDE_CONFIG_DIR": str(profile),
-            "ACCOUNTS_ROUTED_LABEL": "safe",
-            "ACCOUNTS_ROUTED_EMAIL": "safe@example.com",
-        }
-    )
-
-    result = subprocess.run(
-        ["bash", str(REPO / "bin" / "statusline.sh")],
-        input=json.dumps(fixture),
-        text=True,
-        capture_output=True,
-        env=env,
-        check=True,
-    )
-
-    assert "safe" in result.stdout
-    assert "set preferred pending" in result.stdout
-
-
-def test_statusline_says_when_an_env_pin_is_bypassed(tmp_path):
-    home = tmp_path / "home"
-    (home / ".claude").mkdir(parents=True)
-    (home / ".claude" / "statusline.conf").write_text("MAX_COLS=200\n")
-    profile = home / ".accounts" / "profiles" / "safe"
-    profile.mkdir(parents=True)
-    project = tmp_path / "project"
-    project.mkdir()
-    fixture = json.loads((REPO / "test" / "fixtures" / "input.json").read_text())
-    fixture["workspace"]["current_dir"] = str(project)
-    env = os.environ.copy()
-    env.update(
-        {
-            "HOME": str(home),
-            "TZ": "America/Los_Angeles",
-            "CLAUDE_CONFIG_DIR": str(profile),
-            "ACCOUNTS_PIN": "preferred",
-            "ACCOUNTS_ROUTED_LABEL": "safe",
-            "ACCOUNTS_ROUTED_EMAIL": "safe@example.com",
-        }
-    )
-
-    result = subprocess.run(
-        ["bash", str(REPO / "bin" / "statusline.sh")],
-        input=json.dumps(fixture),
-        text=True,
-        capture_output=True,
-        env=env,
-        check=True,
-    )
-
-    assert "pin preferred bypassed" in result.stdout
-
-
 def test_advisory_usage_at_the_wall_hands_off_a_running_session(tmp_path):
     # Inverts the rule this test previously pinned. Holding a live session until
     # a real 429 meant riding an account to exhaustion with idle accounts on the
@@ -3123,7 +3051,6 @@ def test_global_generation_change_on_the_current_account_keeps_the_child_running
     first = {"profile": "/p/first", "label": "first", "email": "first@x", "org_uuid": "o1"}
     calls = []
     launches = []
-    scopes = []
     snapshots = iter(
         [
             ({"mode": "set", "label": "first", "global_generation": 1, "policy_scope": "pane"}, (1, (2, 3))),
@@ -3151,17 +3078,12 @@ def test_global_generation_change_on_the_current_account_keeps_the_child_running
     )
     monkeypatch.setattr(claude_router, "read_router_state", lambda _path: {"session_id": session_id})
     monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
-    monkeypatch.setattr(
-        claude_router, "write_policy_scope", lambda _path, scope: scopes.append(scope)
-    )
     selections = []
     _pin_test_harness(monkeypatch, session_id, selections)
     monkeypatch.setattr(claude_router.accounts, "select_profile", lambda **kwargs: first)
 
     assert claude_router.run_supervised("/real/claude", []) == 0
     assert len(launches) == 1
-    # the child never relaunched; its footer learns the new scope from the sidecar
-    assert scopes == ["pane", "global"]
 
 
 def test_reissued_fable_mode_on_the_current_fable_account_keeps_the_child_running(monkeypatch):
@@ -3196,23 +3118,12 @@ def test_reissued_fable_mode_on_the_current_fable_account_keeps_the_child_runnin
     )
     monkeypatch.setattr(claude_router, "read_router_state", lambda _path: {"session_id": session_id})
     monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
-    monkeypatch.setattr(claude_router, "write_policy_scope", lambda _path, _scope: None)
     _pin_test_harness(monkeypatch, session_id, [])
     monkeypatch.setattr(claude_router.accounts, "select_profile", lambda **kwargs: first)
 
     assert claude_router.run_supervised("/real/claude", []) == 0
     assert len(launches) == 1
     assert claude_router.option_value(launches[0], "--model") == "fable"
-
-
-def test_policy_scope_sidecar_sits_beside_the_router_state(tmp_path):
-    state_path = tmp_path / "account-router-123.json"
-
-    claude_router.write_policy_scope(state_path, "pane")
-
-    sidecar = tmp_path / "account-router-123.policy"
-    assert claude_router.policy_scope_path(state_path) == sidecar
-    assert sidecar.read_text() == "pane\n"
 
 
 def test_global_auto_change_applies_the_global_selection(monkeypatch):
@@ -4036,10 +3947,6 @@ def test_a_model_switch_made_while_a_fable_move_is_pending_wins_over_the_move(mo
         "select_profile",
         lambda **_kw: FIRST if not polls or len(polls) >= 6 else None,
     )
-    scopes = []
-    monkeypatch.setattr(
-        claude_router, "write_policy_scope", lambda _path, scope: scopes.append(scope)
-    )
     monkeypatch.setattr(claude_router, "write_router_state", lambda *_a: None)
     monkeypatch.setattr(
         claude_router,
@@ -4054,7 +3961,6 @@ def test_a_model_switch_made_while_a_fable_move_is_pending_wins_over_the_move(mo
 
     assert len(launches) == 1
     assert handoffs == []
-    assert scopes[-1] == "global"
 
 
 def test_a_child_that_moved_onto_fable_crosses_the_fable_wall_in_process(monkeypatch):
@@ -4847,7 +4753,6 @@ def _removed_directory_harness(
     monkeypatch.chdir(lane)
     monkeypatch.setenv("HOME", str(tmp_path))
     stopped = []
-    scopes = []
     polls = []
 
     def remove_lane():
@@ -4885,9 +4790,6 @@ def _removed_directory_harness(
         "read_router_state",
         lambda _path: {"session_id": session_id, "model": "Opus 5"},
     )
-    monkeypatch.setattr(
-        claude_router, "write_policy_scope", lambda _path, scope: scopes.append(scope)
-    )
 
     def stop(child, *_):
         stopped.append(child)
@@ -4896,14 +4798,14 @@ def _removed_directory_harness(
         return []
 
     monkeypatch.setattr(claude_router, "stop_for_handoff", stop)
-    return stopped, scopes, polls
+    return stopped, polls
 
 
 def test_a_strict_wall_stops_a_session_whose_directory_was_removed_and_says_why(
     tmp_path, monkeypatch, capsys
 ):
     monkeypatch.setenv("ACCOUNTS_STRICT_QUOTA", "1")
-    stopped, _scopes, _polls = _removed_directory_harness(
+    stopped, _polls = _removed_directory_harness(
         monkeypatch, tmp_path, str(uuid.uuid4()), 3
     )
     monkeypatch.setattr(claude_router.accounts, "hard_session_limit_enabled", lambda: True)
@@ -4922,7 +4824,7 @@ def test_a_strict_wall_stops_a_session_whose_directory_was_removed_and_says_why(
 def test_a_directory_removed_while_the_child_is_stopped_ends_the_move(
     tmp_path, monkeypatch, capsys
 ):
-    stopped, _scopes, polls = _removed_directory_harness(
+    stopped, polls = _removed_directory_harness(
         monkeypatch,
         tmp_path,
         str(uuid.uuid4()),
@@ -4941,7 +4843,7 @@ def test_a_directory_removed_while_the_child_is_stopped_ends_the_move(
 
 
 def test_a_fable_wall_crossed_in_place_and_read_at_exit_ends_cleanly(tmp_path, monkeypatch):
-    _stopped, _scopes, _polls = _removed_directory_harness(
+    _stopped, _polls = _removed_directory_harness(
         monkeypatch, tmp_path, str(uuid.uuid4()), 3
     )
     transcript = tmp_path / "session.jsonl"
@@ -5034,7 +4936,7 @@ def test_a_planned_pick_for_a_removed_directory_leaves_the_lease_alone(
 ):
     args, rendered, mode, pick, _target, exhausted, near_wall = PLANNED_MOVE_BRANCHES[branch]
     session_id = str(uuid.uuid4())
-    _stopped, _scopes, polls = _removed_directory_harness(
+    _stopped, polls = _removed_directory_harness(
         monkeypatch, tmp_path, session_id, 3, mode=lambda: mode(polls)
     )
     monkeypatch.setattr(
@@ -5054,38 +4956,6 @@ def test_a_planned_pick_for_a_removed_directory_leaves_the_lease_alone(
     claude_router.run_supervised("/real/claude", args)
 
     assert set(picks) <= {None}
-
-
-def test_a_mode_change_onto_the_current_account_still_applies_after_the_directory_was_removed(
-    tmp_path, monkeypatch
-):
-    _stopped, scopes, polls = _removed_directory_harness(
-        monkeypatch,
-        tmp_path,
-        str(uuid.uuid4()),
-        4,
-        mode=lambda: (
-            ({"mode": "auto"}, (1, 1))
-            if len(polls) < 3
-            else ({"mode": "set", "label": "first", "policy_scope": "pane"}, (2, 2))
-        ),
-    )
-    # First the child crosses a fable wall itself, then the pin lands on its account.
-    transcript = tmp_path / "session.jsonl"
-    transcript.write_text("")
-    monkeypatch.setattr(claude_router, "session_transcript_path", lambda _sid: transcript)
-    limits = iter(["fable"])
-    monkeypatch.setattr(
-        claude_router,
-        "read_new_session_limit",
-        lambda _path, offset, **_kw: (next(limits, None), offset),
-    )
-    monkeypatch.setattr(claude_router, "mark_detected_limit", lambda *_a: None)
-    monkeypatch.setattr(claude_router.accounts, "select_profile", lambda **_kw: FIRST)
-
-    assert claude_router.run_supervised("/real/claude", ["--model", "fable"]) == 0
-
-    assert scopes[-1] == "pane"
 
 
 def test_the_removed_directory_notice_names_no_session_that_was_never_saved(

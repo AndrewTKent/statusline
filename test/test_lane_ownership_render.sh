@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A lane's status line: one row with the PRs the ownership list gives it, and the photon lanes it owns.
 set -euo pipefail
-unset ACCOUNTS_ROUTED_LABEL ACCOUNTS_ROUTED_EMAIL ACCOUNTS_ROUTED_ORG_UUID ACCOUNTS_POLICY_SCOPE ACCOUNTS_ROUTER_STATE
+unset ACCOUNTS_ROUTED_LABEL ACCOUNTS_ROUTED_EMAIL ACCOUNTS_ROUTED_ORG_UUID ACCOUNTS_ROUTER_STATE
 unset TMUX TMUX_PANE ITERM_SESSION_ID TERM_SESSION_ID REMOTE_JOBS_SHOW_ALL
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

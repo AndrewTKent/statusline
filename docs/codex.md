@@ -15,7 +15,7 @@ codex-statusline --sandbox read-only --ask-for-approval on-request
 ## The footer
 
 The default launcher uses a fixed bottom pane matching the multi-line Claude
-Code status view. It shows the current model, elapsed time, routed account,
+Code status view. It shows the current model, routed account,
 repository and branch, context use, local tokens consumed, purchased credits,
 permissions, and each registered Codex account's weekly quota and reset time.
 Codex does not expose a fixed token balance
@@ -61,7 +61,7 @@ It applies to launcher commands; existing tmux servers keep their running versio
 
 Set `CODEX_STATUSLINE_NATIVE=1` for Codex's compact one-row footer and
 `--no-alt-screen`. Native mode preserves normal terminal scrollback but cannot
-show account, elapsed time, daily or lifetime tokens, linked agents, or the
+show account, daily or lifetime tokens, linked agents, or the
 Claude Code-style multi-row layout.
 
 ## Refresh
