@@ -95,6 +95,8 @@ CARRIED_FIELDS = (
     "handoffs", "handoffs_last_hour", "workflows",
 )
 PROC = Path("/proc")
+# codex-router names the account it picked in the environment of the Codex it starts.
+CODEX_LABEL = b"CODEX_ROUTED_LABEL="
 STAT_STARTTIME = 19  # field 22 of /proc/<pid>/stat, counted after the ")" that ends field 2
 
 # When the running publish stops starting commands; main() sets it.
@@ -111,6 +113,11 @@ class Process(NamedTuple):
     started: float
 
 
+class CodexPass(NamedTuple):
+    started: float
+    account: str
+
+
 class Machine(NamedTuple):
     """One publish's reads of this machine. `failed` names the reads that failed; their fields are empty."""
     queue: list[str]
@@ -118,8 +125,8 @@ class Machine(NamedTuple):
     table: dict[int, Process]
     routers: dict[str, dict]
     unread_routers: set[str]
-    codex: set[str]
-    orphaned_codex: dict[str, float]
+    codex: dict[str, CodexPass]
+    orphaned_codex: dict[str, CodexPass]
     failed: set[str]
 
 
@@ -472,16 +479,33 @@ def last_change(directory: Path, session: Path | None) -> int:
     return int(max((mtime(path) for path in [*written, *journals(session)]), default=0.0))
 
 
-def codex_sessions(panes: dict[str, set[int]], table: dict[int, Process]) -> tuple[set[str], dict[str, float]]:
-    """A Codex process belongs to its pane, or its working directory if it outlived the pane."""
-    sessions: set[str] = set()
-    worktrees: dict[str, float] = {}
+def codex_account(pid: int) -> str:
+    """The account a Codex process runs on, named as the account rows name it; "" when it carries none.
+    Nothing else of its environment is kept."""
+    try:
+        environment = (PROC / str(pid) / "environ").read_bytes()
+    except OSError:
+        return ""
+    label = next((entry for entry in environment.split(b"\0") if entry.startswith(CODEX_LABEL)), CODEX_LABEL)
+    name = label.removeprefix(CODEX_LABEL).decode(errors="replace")
+    return f"{name}-codex" if name else ""
+
+
+def codex_sessions(
+    panes: dict[str, set[int]], table: dict[int, Process]
+) -> tuple[dict[str, CodexPass], dict[str, CodexPass]]:
+    """A Codex process belongs to its pane, or its working directory if it outlived the pane. The oldest
+    under a pane is the lane's own pass; one that pass started for itself may be on another account."""
+    sessions: dict[str, CodexPass] = {}
+    worktrees: dict[str, CodexPass] = {}
     for pid, process in table.items():
         if process.command != "codex":
             continue
+        codex = CodexPass(process.started, codex_account(pid))
         attached = owners(pid, panes, table)
+        for session in attached:
+            sessions[session] = min(codex, sessions.get(session, codex), key=lambda one: one.started)
         if attached:
-            sessions.update(attached)
             continue
         try:
             cwd = os.readlink(PROC / str(pid) / "cwd")
@@ -489,7 +513,7 @@ def codex_sessions(panes: dict[str, set[int]], table: dict[int, Process]) -> tup
             continue  # A dead process has no cwd. Other users' processes are unreadable.
         except OSError as error:
             raise ReadFailed("codex cwd") from error
-        worktrees[cwd] = max(process.started, worktrees.get(cwd, 0.0))
+        worktrees[cwd] = max(codex, worktrees.get(cwd, codex), key=lambda one: one.started)
     return sessions, worktrees
 
 
@@ -820,7 +844,7 @@ def read_machine() -> Machine:
     table = attempt(failed, "processes", processes, {})
     routers, unread = attempt(failed, "routers", lambda: routers_by_session(panes, table), ({}, set()))
     queue = attempt(failed, "queue", queued_slugs, [])
-    codex, orphaned_codex = attempt(failed, "codex cwd", lambda: codex_sessions(panes, table), (set(), {}))
+    codex, orphaned_codex = attempt(failed, "codex cwd", lambda: codex_sessions(panes, table), ({}, {}))
     return Machine(queue, panes, table, routers, unread, codex, orphaned_codex, failed)
 
 
@@ -860,9 +884,10 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
     router = machine.routers.get(slug, {})
     queued = slug in machine.queue
     sent_at = as_int(job.get("sent_at"))
-    orphaned_at = machine.orphaned_codex.get(os.path.realpath(worktree)) if worktree and machine.orphaned_codex else None
+    orphan = machine.orphaned_codex.get(os.path.realpath(worktree)) if worktree and machine.orphaned_codex else None
     # /proc/stat truncates boot time to integer seconds before we add the process's start ticks.
-    orphaned_codex = orphaned_at is not None and orphaned_at + 1 > sent_at
+    orphaned_codex = orphan is not None and orphan.started + 1 > sent_at
+    codex = machine.codex.get(slug) or (orphan if orphaned_codex else None)
     # A lane sent again under the same slug starts over: only this send's session counts.
     started = bool(sent_at) and as_int(previous.get("started")) == sent_at
     # None until a read settles it: a report that could not be read leaves it there.
@@ -878,7 +903,7 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
         else:
             failed |= machine.failed
             if not failed:
-                state = session_state(router, queued, after, slug in machine.codex or orphaned_codex, quota)
+                state = session_state(router, queued, after, codex is not None, quota)
             if state == "running":
                 pane = attempt(failed, "pane", lambda: pane_state(slug), "")
                 state = None if failed else "prompt" if pane == "prompt" else state
@@ -901,7 +926,7 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
         "head": attempt(failed, "git", lambda: git_head(worktree), previous.get("head", "")),
         "unpushed": attempt(failed, "git", lambda: unpushed_commits(worktree, str(job.get("branch") or "")),
                             previous.get("unpushed", 0)),
-        "account": str(router.get("label") or ""),
+        "account": str(router.get("label") or (codex.account if codex else "")),
         "origin_session": str(job.get("origin_session") or ""),
         "origin_pane": str(job.get("origin_pane") or ""),
         "origin_lane": str(job.get("origin_lane") or ""),

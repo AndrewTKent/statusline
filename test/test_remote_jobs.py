@@ -73,13 +73,15 @@ def pane_reader_says(monkeypatch, state):
     also_run(monkeypatch, "bash", answer(state + "\n"))
 
 
-def write_process(box, pid, parent, command="bash", started=0.0):
+def write_process(box, pid, parent, command="bash", started=0.0, codex_label=None):
     """A /proc/<pid>/stat whose fields after the name are state, parent and, at index 19, start."""
     process = box.parent / "proc" / str(pid)
     process.mkdir(parents=True)
     ticks = int(started * os.sysconf("SC_CLK_TCK"))
     fields = ["S", str(parent), *["0"] * 17, str(ticks), "0"]
     (process / "stat").write_text(f"{pid} ({command}) {' '.join(fields)}\n")
+    if codex_label is not None:
+        (process / "environ").write_bytes(f"HOME=/h\0CODEX_ROUTED_LABEL={codex_label}\0SECRET=x\0".encode())
 
 
 def write_job(box, slug="demo", worktree="/w"):
@@ -232,6 +234,34 @@ class TestState:
             (box.parent / "proc" / "102" / "cwd").symlink_to(cwd)
 
         assert only_job(remote_jobs.build(2000.0))["state"] == expected
+
+    @pytest.mark.parametrize("router_label,expected", [(None, "team-1-codex"), ("team-2", "team-2")])
+    def test_a_lane_names_the_account_of_its_codex_pass_until_claude_has_it_again(
+        self, box, monkeypatch, router_label, expected
+    ):
+        write_job(box)
+        write_process(box, 102, PANE, "codex", codex_label="team-1")
+        if router_label:
+            write_router_state(box, "s-1", label=router_label)
+        live(monkeypatch, "demo")
+
+        assert only_job(remote_jobs.build(2000.0))["account"] == expected
+
+    def test_a_codex_the_lanes_own_pass_started_does_not_name_the_lanes_account(self, box, monkeypatch):
+        write_job(box)
+        write_process(box, 102, PANE, "codex", started=1500, codex_label="team-1")
+        write_process(box, 100, 102, "codex", started=1600, codex_label="team-3")
+        write_process(box, 103, 102, "codex", started=1600, codex_label="team-3")
+        live(monkeypatch, "demo")
+
+        assert only_job(remote_jobs.build(2000.0))["account"] == "team-1-codex"
+
+    def test_a_codex_pass_that_outlived_its_pane_still_names_its_account(self, box):
+        write_job(box)
+        write_process(box, 102, 1, "codex", started=1500, codex_label="team-1")
+        (box.parent / "proc" / "102" / "cwd").symlink_to("/w")
+
+        assert only_job(remote_jobs.build(2000.0))["account"] == "team-1-codex"
 
     def test_a_router_under_the_lanes_pane_is_its_router_from_any_directory(
         self, box, monkeypatch
