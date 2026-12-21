@@ -720,15 +720,15 @@ class TestFailedReads:
         assert (row["state"], row["stale_since"]) == ("done", 0)
 
     @pytest.mark.parametrize("git", ["timed out", "failed in a worktree that is there"])
-    def test_a_git_read_that_failed_keeps_the_last_head_and_unpushed_count(self, box, monkeypatch, git):
+    def test_a_git_read_that_failed_keeps_the_last_branch_head_and_unpushed_count(self, box, monkeypatch, git):
         write_job(box, worktree=str(box))
-        published(box)
+        published(box, branch="andrew/abc-1-renamed")
         reply = remote_jobs.ReadFailed("git") if git == "timed out" else answer(code=128, stderr="fatal: Out of memory\n")
         also_run(monkeypatch, "git", reply)
 
         row = only_job(remote_jobs.build(2000.0))
 
-        assert (row["head"], row["unpushed"], row["stale_since"]) == ("f00d123", 2, 0)
+        assert (row["branch"], row["head"], row["unpushed"], row["stale_since"]) == ("andrew/abc-1-renamed", "f00d123", 2, 0)
 
     def test_a_worktree_since_removed_has_no_head_and_nothing_unpushed(self, box, monkeypatch):
         write_job(box, worktree=str(box / "removed"))
@@ -737,7 +737,16 @@ class TestFailedReads:
 
         row = only_job(remote_jobs.build(2000.0))
 
-        assert (row["head"], row["unpushed"]) == ("", 0)
+        assert (row["head"], row["unpushed"], row["branch"]) == ("", 0, "andrew/demo")
+
+    @pytest.mark.parametrize("checked_out,branch", [("andrew/abc-1-renamed", "andrew/abc-1-renamed"), ("HEAD", "andrew/demo")])
+    def test_a_lane_publishes_the_branch_its_worktree_is_on_and_when_detached_the_one_it_was_sent_on(
+        self, box, monkeypatch, checked_out, branch
+    ):
+        write_job(box, worktree=str(box))
+        also_run(monkeypatch, "git", answer(f"{checked_out}\n"))
+
+        assert only_job(remote_jobs.build(2000.0))["branch"] == branch
 
     @pytest.mark.parametrize("seen,state", [(True, "held"), (False, "unknown")])
     def test_a_job_file_that_could_not_be_read_keeps_the_lanes_last_row(self, box, monkeypatch, seen, state):
