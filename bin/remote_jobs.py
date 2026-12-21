@@ -304,6 +304,12 @@ def git_head(worktree: str) -> str:
     return git_output(worktree, "rev-parse", "--short", "HEAD") if worktree else ""
 
 
+def checked_out_branch(worktree: str) -> str:
+    """The branch the worktree is on; empty on a detached HEAD, or once the worktree is removed."""
+    name = git_output(worktree, "rev-parse", "--abbrev-ref", "HEAD") if worktree else ""
+    return "" if name == "HEAD" else name
+
+
 def unpushed_commits(worktree: str, branch: str) -> int:
     """Commits the worktree's HEAD holds that no remote-tracking ref holds or held. A rebase or squash pushed from
     another checkout leaves this one on commits the branch's remote once carried, or that the branch has since
@@ -315,7 +321,7 @@ def unpushed_commits(worktree: str, branch: str) -> int:
     if not count:
         return 0
     left: set[str] = set()
-    for name in {branch, git_output(worktree, "rev-parse", "--abbrev-ref", "HEAD")} - {"", "HEAD"}:
+    for name in {branch, checked_out_branch(worktree)} - {""}:
         left |= left_behind(worktree, name)
     return as_int(git_output(worktree, *unpushed, *sorted(left))) if left else count
 
@@ -914,6 +920,7 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
     else:
         quota = {}
     session = session_dir(str(router.get("session_id") or ""))
+    sent_branch = str(job.get("branch") or "")
     row = {
         "state": state,
         "stale_since": 0,
@@ -922,9 +929,10 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
         "queue_position": machine.queue.index(slug) + 1 if queued else 0,
         "after": after,
         "quota": quota,
-        "branch": str(job.get("branch") or ""),
+        "branch": attempt(failed, "git", lambda: checked_out_branch(worktree) or sent_branch,
+                          previous.get("branch", sent_branch)),
         "head": attempt(failed, "git", lambda: git_head(worktree), previous.get("head", "")),
-        "unpushed": attempt(failed, "git", lambda: unpushed_commits(worktree, str(job.get("branch") or "")),
+        "unpushed": attempt(failed, "git", lambda: unpushed_commits(worktree, sent_branch),
                             previous.get("unpushed", 0)),
         "account": str(router.get("label") or (codex.account if codex else "")),
         "origin_session": str(job.get("origin_session") or ""),
