@@ -76,16 +76,6 @@ class TestKeychain:
 
 
 class TestEffectivePcts:
-    def test_past_reset_zeroes(self):
-        # A past reset zeroes only when confirmed by a poll after it
-        # (last_seen newer than the reset).
-        row = {
-            "five_hour_pct": 97.0,
-            "five_hour_reset": (NOW - timedelta(minutes=1)).isoformat(),
-            "last_seen": NOW.timestamp(),
-        }
-        assert accounts.effective_pcts(row, NOW)["five_hour"] == 0.0
-
     def test_future_reset_keeps_pct(self):
         row = {
             "five_hour_pct": 55.0,
@@ -106,7 +96,7 @@ class TestEffectivePcts:
         # the past WITHOUT a re-poll (last_seen older than the reset). The
         # window is NOT confirmed empty; effective must return the last-known
         # pct, not 0, or it strands a switch onto a spent account.
-        now = datetime(2026, 7, 20, 19, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 7, 20, 18, 5, 1, tzinfo=timezone.utc)
         reset_past = datetime(2026, 7, 20, 18, 0, tzinfo=timezone.utc)
         polled_before_reset = datetime(2026, 7, 20, 17, 30, tzinfo=timezone.utc).timestamp()
         row = {
@@ -115,6 +105,13 @@ class TestEffectivePcts:
             "last_seen": polled_before_reset,
         }
         assert accounts.effective_pcts(row, now)["fable"] == 100.0
+
+    @pytest.mark.parametrize("window", ["seven_day", "fable"])
+    def test_a_weekly_window_reads_empty_for_five_minutes_with_no_poll(self, window):
+        reset = datetime(2026, 7, 20, 18, 0, tzinfo=timezone.utc)
+        row = {f"{window}_pct": 100.0, f"{window}_reset": reset.isoformat(), "last_seen": reset.timestamp() - 60}
+
+        assert accounts.effective_pcts(row, reset + timedelta(seconds=299))[window] == 0.0
 
     def test_confirmed_reset_shows_empty(self):
         # Polled AFTER the reset (last_seen newer) → the window really rolled
@@ -328,6 +325,59 @@ def test_hard_session_limit_bypasses_a_forced_exhausted_pin(monkeypatch):
     assert selections[1]["ignore_policy"] is True
 
 
+@pytest.mark.parametrize(
+    ("leaves", "window"),
+    [
+        (accounts.profile_session_limit_reached, "five_hour"),
+        (accounts.profile_near_wall, "five_hour"),
+        (accounts.profile_fable_limit_reached, "fable"),
+    ],
+    ids=["hard-limit", "near-wall", "fable"],
+)
+def test_a_running_session_stays_on_a_window_that_reset_however_long_the_poll_is_overdue(leaves, window, monkeypatch):
+    reset = time.time() - 360
+    row = {
+        "five_hour_pct": 5.0,
+        "seven_day_pct": 5.0,
+        f"{window}_pct": 100.0,
+        f"{window}_reset": datetime.fromtimestamp(reset, tz=timezone.utc).isoformat(),
+        "last_seen": reset - 60,
+    }
+    entry = {"blob": _live_blob("work"), "email": "work@x", "org_uuid": "org-work"}
+    monkeypatch.setattr(accounts, "load_blobs", lambda: {"accounts": {"work": entry}})
+    monkeypatch.setattr(accounts, "load_resets", lambda: {"work@x|org-work": row})
+    monkeypatch.setattr(accounts, "load_session_limits", lambda _now: {})
+
+    assert leaves("work") is False
+
+
+def test_a_limit_read_long_after_its_window_reset_holds_for_the_fallback():
+    detected_at = NOW.timestamp() + 360.0
+
+    assert accounts.limit_expires_at(NOW, detected_at) == detected_at + accounts.SESSION_LIMIT_FALLBACK_S
+
+
+@pytest.mark.parametrize(
+    ("mark", "window", "key"),
+    [
+        (accounts.mark_session_limit, "five_hour_reset", "work@example.com|org-work"),
+        (accounts.mark_fable_limit, "fable_reset", "work@example.com|org-work|fable"),
+    ],
+    ids=["session", "fable"],
+)
+def test_a_limit_read_just_after_its_window_reset_holds_for_the_first_five_minutes(
+    mark, window, key, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(accounts, "load_resets", lambda: {"work@example.com|org-work": {window: NOW.isoformat()}})
+    monkeypatch.setattr(accounts, "SESSION_LIMITS_PATH", tmp_path / "session-limits.json")
+    monkeypatch.setattr(accounts, "LOCK_PATH", tmp_path / "accounts.lock")
+    monkeypatch.setattr(accounts, "_lock_depth", 0)
+
+    mark("work@example.com", "org-work", now_ts=NOW.timestamp() + 60.0)
+
+    assert json.loads((tmp_path / "session-limits.json").read_text())[key]["expires_at"] == NOW.timestamp() + 300.0
+
+
 def test_mark_session_limit_quarantines_stale_usage_until_reset(
     tmp_path,
     monkeypatch,
@@ -458,10 +508,9 @@ def test_cli_help_describes_hard_force_and_live_supervision(monkeypatch, capsys)
     assert exit_info.value.code == 0
     output = capsys.readouterr().out
     assert "force every supervised session onto <label>" in output
-    assert "route supervised sessions to the freshest account" in output
+    assert "route each new session to the freshest account; running ones stay" in " ".join(output.split())
     assert "5h/7d/fable headroom" in output
     assert "prefer <label> while quota is safe" not in output
-    assert "route new sessions" not in output
 
 
 class TestBlobAccessToken:
@@ -697,6 +746,19 @@ class TestSessionRouting:
         assert sorted(collections.Counter(picked).values()) == [23, 27]
         assert len(leases) == 50
 
+    def test_a_crowd_spreads_when_every_account_is_past_its_ceiling(self, tmp_path, monkeypatch):
+        self._wire_selection(
+            tmp_path,
+            monkeypatch,
+            [accounts_row("first", 82.0, seven_day=10.0), accounts_row("second", 92.0, seven_day=10.0)],
+            [],
+        )
+
+        picked = [accounts.select_profile(lease_pid=100 + n)["label"] for n in range(12)]
+
+        # 15 and 5 points short of the 97% hard wall.
+        assert collections.Counter(picked) == {"first": 9, "second": 3}
+
     def test_forty_sessions_leaving_a_wall_at_once_spread_over_the_accounts_with_room(self, tmp_path, monkeypatch):
         leases = [{"pid": n, "session_id": f"s{n}", "label": "walled", "model_family": "general"} for n in range(40)]
         self._wire_selection(
@@ -890,7 +952,14 @@ class TestHandoffTarget:
             require_fable=False,
         ) == "first"
 
-    def test_auto_mode_converges_live_sessions_on_the_freshest_account(
+    def test_a_session_leaving_its_wall_counts_the_ones_there_when_every_account_is_past_its_ceiling(self, monkeypatch):
+        rows = [accounts_row(label, pct, seven_day=10.0) for label, pct in (("full", 100.0), ("a", 85.0), ("b", 86.0))]
+        self._wire(monkeypatch, rows)
+        monkeypatch.setattr(accounts, "load_session_leases", lambda: [{"pid": 1, "label": "a"}])
+
+        assert accounts.handoff_target("full", require_fable=False) == "b"
+
+    def test_auto_mode_hands_a_leaving_session_to_the_freshest_account(
         self, monkeypatch
     ):
         rows = [
@@ -1008,12 +1077,11 @@ class TestHandoffTarget:
     @pytest.mark.parametrize(
         ("label", "standing", "wanted"),
         [
-            ("max-1", (0.0, 4.0), True),
-            ("max-1", (4.0, 4.0), False),
+            ("max-1", (0.0, 4.0), False),
             ("team-1", (0.0, 4.0), False),
             ("team-1", (4.0, 4.0), True),
         ],
-        ids=["max-while-the-teams-lead", "max-while-the-teams-are-spent", "team-that-leads", "team-past-its-share"],
+        ids=["max-while-the-teams-lead", "team-that-leads", "team-past-its-share"],
     )
     def test_a_cold_session_moves_only_off_an_account_work_should_not_go_to(self, monkeypatch, label, standing, wanted):
         rows = [
@@ -1026,6 +1094,28 @@ class TestHandoffTarget:
         monkeypatch.setattr(accounts, "pacing_today", lambda rows=None, now=None: pace)
 
         assert accounts.rehome_wanted(label) is wanted
+
+    def test_a_cold_session_leaves_an_excluded_account(self, monkeypatch):
+        self._wire(monkeypatch, [accounts_row("max-1", 10.0, seven_day=10.0), accounts_row("max-2", 10.0, seven_day=10.0)])
+        monkeypatch.setattr(accounts, "excluded_labels", lambda: {"max-1"})
+        monkeypatch.setattr(accounts, "pacing_today", lambda rows=None, now=None: None)
+
+        assert (accounts.rehome_wanted("max-1"), accounts.rehome_wanted("max-2")) == (True, False)
+
+    def test_a_cold_session_leaves_an_account_whose_login_or_plan_is_dead(self, monkeypatch):
+        dead = {**accounts_row("max-1", 10.0, seven_day=10.0), "expired": True}
+        self._wire(monkeypatch, [dead, accounts_row("max-2", 10.0, seven_day=10.0)])
+        monkeypatch.setattr(accounts, "pacing_today", lambda rows=None, now=None: None)
+
+        assert (accounts.rehome_wanted("max-1"), accounts.rehome_wanted("max-2")) == (True, False)
+
+    def test_a_cold_session_stays_on_a_team_account_too_full_for_new_work(self, monkeypatch):
+        rows = [accounts_row("team-1", 85.0, seven_day=30.0), accounts_row("team-2", 10.0, seven_day=30.0)]
+        self._wire(monkeypatch, rows)
+        pace = self._pace({"team-1": (0.0, 4.0), "team-2": (0.0, 4.0)})
+        monkeypatch.setattr(accounts, "pacing_today", lambda rows=None, now=None: pace)
+
+        assert accounts.rehome_wanted("team-1") is False
 
     def test_fable_session_ignores_advisory_usage_below_the_threshold(
         self,
@@ -1670,6 +1760,17 @@ class TestPacedRouting:
         )
 
         assert accounts.select_profile()["label"] == "team-1"
+
+    def test_a_team_account_takes_the_next_session_from_the_minute_its_window_reopens(self, tmp_path, monkeypatch, capsys):
+        reopened = time.time() - 30
+        resets = {
+            **self._account("team-1", 100.0, 17.0, 6.0, seen_ago=120.0),
+            **self._account("max-1", 0.0, 10.0, 3.0),
+        }
+        resets["team-1@x|org-team-1"]["five_hour_reset"] = datetime.fromtimestamp(reopened, tz=timezone.utc).isoformat()
+        self._board(tmp_path, monkeypatch, resets)
+
+        assert (self._lead(capsys), accounts.select_profile()["label"]) == ("claude team-1", "team-1")
 
     def test_a_paced_account_at_its_wall_never_leads_a_handoff(self, tmp_path, monkeypatch):
         self._board(
@@ -3897,6 +3998,29 @@ class TestCmdStatus:
         assert captured == [blobs]
         assert "mode: AUTO" in capsys.readouterr().out
 
+    @pytest.mark.parametrize(
+        "command", [accounts.cmd_status, accounts.cmd_auto, accounts.cmd_fable], ids=["status", "auto", "fable"]
+    )
+    def test_the_account_named_next_counts_the_sessions_there_as_a_launch_does(self, command, monkeypatch, capsys):
+        monkeypatch.setattr(accounts, "locked", lambda blocking=True: nullcontext())
+        monkeypatch.setattr(accounts, "load_blobs", lambda: {"accounts": {}})
+        monkeypatch.setattr(accounts, "capture_live_to_blobs", lambda blobs: None)
+        monkeypatch.setattr(accounts, "sync_profile_credentials", lambda blobs, persist: set())
+        monkeypatch.setattr(accounts, "load_mode", lambda: {"mode": "auto", "label": None})
+        monkeypatch.setattr(accounts, "save_mode", lambda mode, label: None)
+        monkeypatch.setattr(accounts, "excluded_labels", set)
+        monkeypatch.setattr(accounts, "pacing_today", lambda rows=None, now=None: None)
+        monkeypatch.setattr(
+            accounts,
+            "route_rows",
+            lambda blobs, active, now: [accounts_row(label, 87.0, seven_day=10.0, fable=100.0) for label in ("first", "second")],
+        )
+        monkeypatch.setattr(accounts, "load_session_leases", lambda: [{"pid": 1, "label": "first"}])
+
+        command(types.SimpleNamespace())
+
+        assert re.search(r"(general:|next:?) second", capsys.readouterr().out)
+
     def test_marks_excluded_accounts(self, monkeypatch, capsys):
         monkeypatch.setattr(accounts, "locked", lambda blocking=True: nullcontext())
         monkeypatch.setattr(accounts, "load_blobs", lambda: {"accounts": {}})
@@ -5547,7 +5671,7 @@ class TestStatuslineAccountBoard:
         assert re.search(r"Fable-only\s+12%.*34%\s+100%", fable_row)
         assert re.search(r"Session-only\s+100%.*45%\s+67%", session_row)
 
-    def _render_reset_row(self, tmp_path, last_seen):
+    def _render_reset_row(self, tmp_path, last_seen, reset_ago=3600):
         repo = Path(__file__).resolve().parent.parent
         home = tmp_path / "home"
         claude_dir = home / ".claude"
@@ -5572,7 +5696,7 @@ class TestStatuslineAccountBoard:
                 "org_uuid": "forced-org",
                 "five_hour_pct": 100,
                 "five_hour_reset": datetime.fromtimestamp(
-                    now - 3600, tz=timezone.utc
+                    now - reset_ago, tz=timezone.utc
                 ).isoformat(),
                 "seven_day_pct": 30,
                 "last_seen": last_seen,
@@ -5709,6 +5833,11 @@ class TestStatuslineAccountBoard:
 
         assert re.search(r"Forced\s+100%(?:\s|$)", row)
         assert "reset pending" in row
+
+    def test_a_window_just_reset_shows_empty_as_the_router_reads_it(self, tmp_path):
+        row = self._render_reset_row(tmp_path, int(time.time()) - 120, reset_ago=60)
+
+        assert re.search(r"Forced\s+0%(?:\s|$)", row)
 
     def test_post_reset_poll_confirms_empty_window(self, tmp_path):
         row = self._render_reset_row(tmp_path, int(time.time()) - 1800)

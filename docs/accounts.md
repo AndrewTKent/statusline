@@ -72,7 +72,7 @@ count the status line shows.
 | `accounts set <label>` | Force every supervised session onto `<label>`; refused where `ACCOUNTS_PINS=0` |
 | `accounts pane set <label>` | Pin only the current terminal pane to `<label>`; refused where `ACCOUNTS_PINS=0` |
 | `accounts pane clear` | Return the current pane to the global policy |
-| `accounts auto` | Clear global and pane pins, then route supervised sessions to the freshest account |
+| `accounts auto` | Clear global and pane pins, then route each new session to the freshest account; running ones stay until theirs cannot carry them |
 | `accounts fable` | Switch live supervised sessions to Fable while headroom is available |
 | `accounts status` | Mode, the route order, per-account 5h/7d/Fable headroom + ⚠login flags |
 | `accounts lead` | One line naming where new work on this machine goes now, Claude or Codex: `claude <label>`, `codex <label>` or `none` |
@@ -182,15 +182,15 @@ ACCOUNTS_ROUTE_ORDER="acme-max*"
   reaches a wall together spreads over every account with room instead of
   moving as one.
 - **No account under those ceilings:** the last resort takes the most runway
-  under the 97% hard wall, as it does without the order.
+  per live session under the 97% hard wall, as it does without the order.
 - **Fable.** A Fable session goes to the first group with Fable headroom, lowest
   Fable use first within it, and Fable mode's preference ranks the same way.
 - **A running session is never moved because an earlier group has room.** It
   moves only at its departure wall, its Fable wall or a pin, or once its prompt
-  cache has gone cold under pacing (below). Once the first group is spent and
-  work spills to the next, sessions there stay until their own wall; new
-  sessions go back to the first group as soon as one of its accounts can take
-  work again, such as after its weekly reset.
+  cache has gone cold on an account that is out for the day (below). Once the
+  first group is spent and work spills to the next, sessions there stay until
+  their own wall; new sessions go back to the first group as soon as one of its
+  accounts can take work again, such as after its weekly reset.
 - **A pin outranks the order** (`accounts set`, `accounts pane set`,
   `ACCOUNTS_PIN`).
 - `accounts status` prints the order in force, for example
@@ -289,22 +289,27 @@ left before the weekly reset".
   context on the account it lands on, since the cache is not shared between
   accounts. Moving every running session off at once paid that rebuild for
   each one and herded them onto one account.
-- **A session whose prompt cache has gone cold moves to where work should go.**
-  Under `accounts auto`, a session whose transcript and subagents have written
-  nothing for an hour, the prompt cache's lifetime, rebuilds its context on
-  resume wherever it runs, so a move costs it nothing extra. It moves when its
-  account takes no new work (past its share, excluded, or past the ceilings)
-  or when a paced account leads for new work and its own does not, such as a
-  team account whose five-hour window has reopened while the session sits on
-  a Max one. It moves to the account a handoff would pick, with no prompt, so
-  it resumes idle; one with a background shell or a Workflow in flight stays,
-  and so does one that could not go on there as a copy (below), which is looked
-  at again after half an hour.
-  Warm sessions are never moved to rebalance, so work returns to a reopened
-  window through new launches and cold sessions, a few at a time. Andrew,
-  2026-12-17 1:43pm PST: "also switching all the time feels insane too",
-  "like that costs a ton in tokens", "because cahche isnt shared between
-  accounts".
+- **A session whose prompt cache has gone cold leaves an account that is out
+  for the day.** Under `accounts auto`, a session whose transcript and
+  subagents have written nothing for an hour, the prompt cache's lifetime,
+  rebuilds its context on resume wherever it runs, so a move costs it nothing
+  extra. It moves when its account is past its share of the day or excluded, or
+  its login or plan is dead, and for no other reason. It moves to the account a handoff would pick, with
+  no prompt, so it resumes idle; one with a background shell or a Workflow in
+  flight stays, and so does one that could not go on there as a copy (below),
+  which is looked at again after half an hour. Andrew, 2026-12-17 1:43pm PST:
+  "also switching all the time feels insane too", "like that costs a ton in
+  tokens", "because cahche isnt shared between accounts".
+- **A team account that opens up takes the next new sessions, and no running
+  one.** A window reads as empty from the minute it resets, before the next
+  poll, so the next launch goes there. Five minutes past the reset, only a poll
+  since it proves the room for another launch; a session already there stays. A
+  session running on another account, warm or cold, stays until that account can
+  no longer carry it.
+  `accounts auto` moves no running session either; `accounts set` still moves
+  them all. Andrew, 2026-12-23 12:29pm PST: "it should be sort of like a
+  router, right? It shouldn't globally reset everything to Max or globally
+  reset everything to Team."
 - **The pool takes Claude sessions again when nothing else can.** Once no paced
   Claude account can take work and every other account on the machine is
   walled (past its five-hour or weekly ceiling), the paced accounts take work
