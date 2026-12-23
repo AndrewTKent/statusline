@@ -675,6 +675,13 @@ get_subagent_tokens() {
     echo "$SUBAGENT_TOKENS" > "$cache_file"
 }
 
+# Whether the window that reset at EPOCH ($1) reads as empty at NOW ($3): a poll since ($2) says so,
+# or the reset is under 5 minutes old, as accounts.py reads it (REOPENED_S).
+window_reopened() {
+    [ "$1" -le "$3" ] 2>/dev/null || return 1
+    [ "$(($3 - $1))" -lt 300 ] || [ "${2:-0}" -ge "$1" ] 2>/dev/null
+}
+
 iso_to_epoch() {
     local iso_str="$1"
 
@@ -2666,13 +2673,12 @@ if [ "${SHOW_ACCOUNT_RESETS:-0}" = "1" ]; then
             while IFS=$'\x1f' read -r em uuid iso pct seven_day_iso weekly_pct_ledger fbl_iso fable_pct_ledger last_seen_ts; do
                 [ -z "$em" ] && continue
                 ep=""
-                # A reset is empty only after a poll confirms it.
                 pct_state="ok"
                 if [ -n "$iso" ] && [ "$iso" != "null" ]; then
                     ep=$(iso_to_epoch "$iso")
                     if [ -n "$ep" ]; then
                         if [ "$ep" -le "$now_ar" ]; then
-                            if [ -n "$last_seen_ts" ] && [ "$last_seen_ts" -ge "$ep" ] 2>/dev/null; then
+                            if window_reopened "$ep" "$last_seen_ts" "$now_ar"; then
                                 pct_state="reset"
                             else
                                 pct_state="pending"
@@ -2924,8 +2930,7 @@ if [ "${SHOW_ACCOUNT_RESETS:-0}" = "1" ]; then
                 weekly_int=$(printf "%.0f" "$weekly_pct_disp" 2>/dev/null || echo 0)
                 weekly_rank_value="$weekly_pct_disp"
                 if [ "$weekly_known" = "1" ] && [ -n "${sd_ep:-}" ] &&
-                   [ "$sd_ep" -le "$now_ar" ] 2>/dev/null &&
-                   [ -n "$last_seen_ts" ] && [ "$last_seen_ts" -ge "$sd_ep" ] 2>/dev/null; then
+                   window_reopened "$sd_ep" "$last_seen_ts" "$now_ar"; then
                     weekly_rank_value=0
                 fi
                 weekly_rank=""
@@ -2967,8 +2972,7 @@ if [ "${SHOW_ACCOUNT_RESETS:-0}" = "1" ]; then
                     [ -n "$fbl_ep" ] && [ "$fbl_ep" -le "$now_ar" ] 2>/dev/null && fable_state="unknown"
                 fi
                 if [ "$fable_known" = "1" ] && [ -n "$fbl_ep" ] &&
-                   [ "$fbl_ep" -le "$now_ar" ] 2>/dev/null &&
-                   [ -n "$last_seen_ts" ] && [ "$last_seen_ts" -ge "$fbl_ep" ] 2>/dev/null; then
+                   window_reopened "$fbl_ep" "$last_seen_ts" "$now_ar"; then
                     fable_rank_value=0
                 fi
                 fable_rank=""

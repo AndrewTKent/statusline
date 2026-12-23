@@ -68,6 +68,16 @@ def test_hard_limit_kind_stops_rate_walls_always_and_fable_walls_only_for_fable(
     assert claude_router.hard_limit_kind_for("work", family) == kind
 
 
+# For the fake Claudes that change the mode under a running router: the file is swapped in, as
+# `accounts` does, since a router that reads a half-written one migrates it to auto.
+_SWAP_MODE = (
+    "def swap_mode(text):\n"
+    "    changed = home / '.accounts' / 'mode.new'\n"
+    "    changed.write_text(text)\n"
+    "    changed.replace(home / '.accounts' / 'mode.json')\n"
+)
+
+
 def read_exact(fd, size):
     data = bytearray()
     deadline = time.monotonic() + 1
@@ -2483,7 +2493,9 @@ def test_mode_change_before_first_transcript_reuses_the_new_session_id(tmp_path)
     while time.time() < deadline and not log_path.exists():
         time.sleep(0.02)
     assert log_path.exists()
-    mode_path.write_text('{"mode":"fable","label":null}')
+    changed = mode_path.with_name("mode.new")
+    changed.write_text('{"mode":"fable","label":null}')
+    changed.replace(mode_path)
 
     stdout, stderr = process.communicate(timeout=10)
     launches = [json.loads(line) for line in log_path.read_text().splitlines()]
@@ -3127,50 +3139,6 @@ def test_reissued_fable_mode_on_the_current_fable_account_keeps_the_child_runnin
     assert claude_router.run_supervised("/real/claude", []) == 0
     assert len(launches) == 1
     assert claude_router.option_value(launches[0], "--model") == "fable"
-
-
-def test_global_auto_change_applies_the_global_selection(monkeypatch):
-    session_id = str(uuid.uuid4())
-    first = {"profile": "/p/first", "label": "first", "email": "first@x", "org_uuid": "o1"}
-    second = {"profile": "/p/second", "label": "second", "email": "second@x", "org_uuid": "o2"}
-    snapshots = iter(
-        [
-            ({"mode": "set", "label": "first", "global_generation": 1, "policy_scope": "pane"}, (1, (2, 3))),
-            ({"mode": "auto", "label": None, "global_generation": 2, "policy_scope": "global"}, (2, None)),
-        ]
-    )
-    launches = []
-    selections = []
-
-    class Child:
-        def __init__(self, running):
-            self.running = running
-
-        def poll(self):
-            return None if self.running else 0
-
-        def wait(self):
-            return 0
-
-    def select_profile(**kwargs):
-        selections.append(kwargs)
-        return first if len(selections) == 1 else second
-
-    monkeypatch.setattr(claude_router.accounts, "load_mode_snapshot", lambda: next(snapshots))
-    monkeypatch.setattr(claude_router.accounts, "select_profile", select_profile)
-    monkeypatch.setattr(
-        claude_router.subprocess,
-        "Popen",
-        lambda command, **kwargs: launches.append(command) or Child(len(launches) == 1),
-    )
-    monkeypatch.setattr(claude_router, "read_router_state", lambda _path: {"session_id": session_id})
-    monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
-    _pin_test_harness(monkeypatch, session_id, selections)
-    monkeypatch.setattr(claude_router.accounts, "select_profile", select_profile)
-
-    assert claude_router.run_supervised("/real/claude", ["--model", "opus"]) == 0
-    assert len(launches) == 2
-    assert launches[1][-2:] == ["--session-id", session_id]
 
 
 def test_accounts_pin_is_launch_only_for_a_live_supervisor(monkeypatch):
@@ -3832,7 +3800,7 @@ def test_a_mode_change_crossed_in_process_is_not_restarted_when_the_ranking_drif
     monkeypatch.setattr(
         claude_router.accounts,
         "load_mode_snapshot",
-        _mode_schedule(polls, [(0, before, (1, 1)), (2, {"mode": "auto"}, (2, 2))]),
+        _mode_schedule(polls, [(0, before, (1, 1)), (2, {"mode": "set", "label": "second"}, (2, 2))]),
     )
     # Fable is spent everywhere; the best general account changes after the fallback.
     monkeypatch.setattr(
@@ -3855,6 +3823,30 @@ def test_a_mode_change_crossed_in_process_is_not_restarted_when_the_ranking_drif
     assert handoffs == []
 
 
+def test_a_change_to_auto_leaves_a_running_session_on_its_account(monkeypatch):
+    session_id = str(uuid.uuid4())
+    before = {"mode": "set", "label": "first"}
+    launches, handoffs, polls = _fallback_harness(monkeypatch, session_id, before, ticks=6)
+    monkeypatch.setattr(
+        claude_router.accounts,
+        "load_mode_snapshot",
+        _mode_schedule(polls, [(0, before, (1, 1)), (2, {"mode": "auto"}, (2, 2))]),
+    )
+    # New work would go to another account.
+    monkeypatch.setattr(
+        claude_router.accounts,
+        "select_profile",
+        lambda **kw: None if kw.get("depart_from") else SECOND if polls else FIRST,
+    )
+    monkeypatch.setattr(
+        claude_router, "read_router_state", lambda _p: {"session_id": session_id, "model": "Opus 5"}
+    )
+
+    assert claude_router.run_supervised("/real/claude", []) == 0
+
+    assert (_launched_on(launches), handoffs) == ([("first", None)], [])
+
+
 def test_a_wall_during_a_planned_move_that_waits_stands_in_for_it(monkeypatch):
     session_id = str(uuid.uuid4())
     before = {"mode": "set", "label": "first"}
@@ -3862,7 +3854,7 @@ def test_a_wall_during_a_planned_move_that_waits_stands_in_for_it(monkeypatch):
     monkeypatch.setattr(
         claude_router.accounts,
         "load_mode_snapshot",
-        _mode_schedule(polls, [(0, before, (1, 1)), (2, {"mode": "auto"}, (2, 2))]),
+        _mode_schedule(polls, [(0, before, (1, 1)), (2, {"mode": "set", "label": "second"}, (2, 2))]),
     )
 
     def select_profile(**kwargs):
@@ -3902,13 +3894,13 @@ def test_a_wall_after_a_waiting_move_was_called_off_does_not_bring_it_back(monke
     session_id = str(uuid.uuid4())
     before = {"mode": "set", "label": "first"}
     launches, handoffs, polls = _fallback_harness(monkeypatch, session_id, before, ticks=12)
-    # auto plans a move to second that waits; `set first` then calls it off.
+    # `set second` plans a move that waits; `set first` then calls it off.
     monkeypatch.setattr(
         claude_router.accounts,
         "load_mode_snapshot",
         _mode_schedule(
             polls,
-            [(0, before, (1, 1)), (2, {"mode": "auto"}, (2, 2)), (4, before, (3, 3))],
+            [(0, before, (1, 1)), (2, {"mode": "set", "label": "second"}, (2, 2)), (4, before, (3, 3))],
         ),
     )
 
@@ -3942,6 +3934,39 @@ def test_a_wall_after_a_waiting_move_was_called_off_does_not_bring_it_back(monke
     assert claude_router.run_supervised("/real/claude", []) == 0
 
     assert [label for label, _model in _launched_on(launches)] == ["first", "second"]
+
+
+def test_a_move_asked_for_again_after_it_was_called_off_gets_its_own_wait(monkeypatch):
+    session_id = str(uuid.uuid4())
+    first, second = {"mode": "set", "label": "first"}, {"mode": "set", "label": "second"}
+    _launches, _handoffs, polls = _fallback_harness(monkeypatch, session_id, first, ticks=12)
+    monkeypatch.setattr(
+        claude_router.accounts,
+        "load_mode_snapshot",
+        _mode_schedule(polls, [(0, first, (1, 1)), (2, second, (2, 2)), (5, first, (3, 3)), (7, second, (4, 4))]),
+    )
+    monkeypatch.setattr(
+        claude_router.accounts,
+        "select_profile",
+        lambda **_kw: SECOND if 2 <= len(polls) < 5 or len(polls) >= 7 else FIRST,
+    )
+    monkeypatch.setattr(claude_router, "in_flight_workflows", lambda _s: [{"run_id": "wf_x", "script_path": "/w/x.js"}])
+    waits = []
+    monkeypatch.setattr(
+        claude_router,
+        "write_router_state",
+        lambda _path, state: waits.append(state["pending_handoff"]["since"]) if "pending_handoff" in state else None,
+    )
+    monkeypatch.setenv("ACCOUNTS_HANDOFF_GRACE_S", "600")
+    monkeypatch.setattr(
+        claude_router,
+        "read_router_state",
+        lambda _p: {"session_id": session_id, "model": "Opus 4.5"},
+    )
+
+    claude_router.run_supervised("/real/claude", [])
+
+    assert (len(waits) > 2, len(set(waits))) == (True, 2)
 
 
 def test_a_mode_generation_that_comes_back_to_an_earlier_value_is_planned_afresh(
@@ -4315,7 +4340,8 @@ def test_a_set_switch_relaunches_with_the_sessions_brief_and_model(tmp_path):
     fake_claude = tmp_path / "fake-claude"
     fake_claude.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, os, signal, sys, time\n"
+        + _SWAP_MODE
+        + "import json, os, signal, sys, time\n"
         "from pathlib import Path\n"
         "args = sys.argv[1:]\n"
         "sid = next(args[args.index(f) + 1] for f in ('--session-id', '--resume') if f in args)\n"
@@ -4336,7 +4362,7 @@ def test_a_set_switch_relaunches_with_the_sessions_brief_and_model(tmp_path):
         "briefs = home / '.accounts' / 'handoff-briefs'\n"
         "briefs.mkdir(parents=True, exist_ok=True)\n"
         "(briefs / f'{sid}.json').write_text(json.dumps({'prompt': 'resume the loop', 'model': 'fable'}))\n"
-        "(home / '.accounts' / 'mode.json').write_text(\n"
+        "swap_mode(\n"
         "    json.dumps({'version': 2, 'mode': 'set', 'label': 'second', 'global_generation': 2})\n"
         ")\n"
         "time.sleep(20)\n"
@@ -4440,11 +4466,12 @@ def _two_account_home(tmp_path):
 
 
 # The first launch leaves one workflow in flight, switches the mode to `set second`
-# or `auto` (or forgets its account), and finishes the workflow after a pause; the log
+# or `fable` (or forgets its account), and finishes the workflow after a pause; the log
 # records when each launch and the finish happened.
 _IN_FLIGHT_FAKE_CLAUDE = (
     "#!/usr/bin/env python3\n"
-    "import json, os, signal, sys, time\n"
+    + _SWAP_MODE
+    + "import json, os, signal, sys, time\n"
     "from pathlib import Path\n"
     "args = sys.argv[1:]\n"
     "sid = next(args[args.index(f) + 1] for f in ('--session-id', '--resume') if f in args)\n"
@@ -4453,15 +4480,15 @@ _IN_FLIGHT_FAKE_CLAUDE = (
     "with log.open('a') as f:\n"
     "    f.write(json.dumps({'event': 'launch', 'label': os.environ['ACCOUNTS_ROUTED_LABEL'], 'last': args[-1], 't': time.time()}) + '\\n')\n"
     "Path(os.environ['ACCOUNTS_ROUTER_STATE']).write_text(\n"
-    "    json.dumps({'session_id': sid, 'model': 'Opus', 'effort': 'high'})\n"
+    "    json.dumps({'session_id': sid, 'model': 'Fable' if 'fable' in args else 'Opus', 'effort': 'high'})\n"
     ")\n"
     "launches = sum(1 for l in log.read_text().splitlines() if 'launch' in l)\n"
-    "if launches == 2 and os.environ.get('ROUTER_TEST_AUTO'):\n"
+    "if launches == 2 and os.environ.get('ROUTER_TEST_FABLE'):\n"
     "    # The board now favors the account just left; a move already made stays made.\n"
     "    resets = home / '.claude' / 'account-resets.json'\n"
     "    usage = json.loads(resets.read_text())\n"
-    "    usage['first@example.com|org-first'].update(five_hour_pct=10, last_seen=time.time())\n"
-    "    usage['second@example.com|org-second'].update(five_hour_pct=40, last_seen=time.time())\n"
+    "    usage['first@example.com|org-first'].update(fable_pct=10, last_seen=time.time())\n"
+    "    usage['second@example.com|org-second'].update(fable_pct=40, last_seen=time.time())\n"
     "    resets.write_text(json.dumps(usage))\n"
     "    time.sleep(2)\n"
     "if launches >= 2:\n"
@@ -4479,7 +4506,7 @@ _IN_FLIGHT_FAKE_CLAUDE = (
     "    blobs = json.loads((home / '.accounts' / 'blobs.json').read_text())\n"
     "    del blobs['accounts']['first']\n"
     "    (home / '.accounts' / 'blobs.json').write_text(json.dumps(blobs))\n"
-    "    (home / '.accounts' / 'mode.json').write_text(\n"
+    "    swap_mode(\n"
     "        json.dumps({'version': 2, 'mode': 'auto', 'global_generation': 2})\n"
     "    )\n"
     "elif os.environ.get('ROUTER_TEST_PACED'):\n"
@@ -4492,17 +4519,17 @@ _IN_FLIGHT_FAKE_CLAUDE = (
     "    (home / '.accounts' / 'pacing.json').write_text(json.dumps({'version': 1,\n"
     "        'day': datetime.now(timezone.utc).date().isoformat(),\n"
     "        'accounts': {l: [window] for l in ('first', 'second') if fnmatch.fnmatchcase(l, pattern)}}))\n"
-    "elif os.environ.get('ROUTER_TEST_AUTO'):\n"
-    "    # Busier than second, but short of the near-wall departure, so only the mode moves it.\n"
+    "elif os.environ.get('ROUTER_TEST_FABLE'):\n"
+    "    # More of its Fable week used than second's, so fable mode picks second.\n"
     "    resets = home / '.claude' / 'account-resets.json'\n"
     "    usage = json.loads(resets.read_text())\n"
-    "    usage['first@example.com|org-first'].update(five_hour_pct=40, last_seen=time.time())\n"
+    "    usage['first@example.com|org-first'].update(fable_pct=40, last_seen=time.time())\n"
     "    resets.write_text(json.dumps(usage))\n"
-    "    (home / '.accounts' / 'mode.json').write_text(\n"
-    "        json.dumps({'version': 2, 'mode': 'auto', 'global_generation': 2})\n"
+    "    swap_mode(\n"
+    "        json.dumps({'version': 2, 'mode': 'fable', 'global_generation': 2})\n"
     "    )\n"
     "else:\n"
-    "    (home / '.accounts' / 'mode.json').write_text(\n"
+    "    swap_mode(\n"
     "        json.dumps({'version': 2, 'mode': 'set', 'label': 'second', 'global_generation': 2})\n"
     "    )\n"
     "time.sleep(float(os.environ['ROUTER_TEST_FINISH_AFTER']))\n"
@@ -4514,7 +4541,7 @@ _IN_FLIGHT_FAKE_CLAUDE = (
 
 
 def _run_router_with_in_flight_workflow(
-    tmp_path, *, grace: str, finish_after: str, forget: bool = False, auto: bool = False
+    tmp_path, *, grace: str, finish_after: str, forget: bool = False, fable: bool = False
 ):
     home = _two_account_home(tmp_path)
     log_path = tmp_path / "launches.jsonl"
@@ -4533,7 +4560,7 @@ def _run_router_with_in_flight_workflow(
             "ROUTER_TEST_LOG": str(log_path),
             "ROUTER_TEST_FINISH_AFTER": finish_after,
             "ROUTER_TEST_FORGET": "1" if forget else "",
-            "ROUTER_TEST_AUTO": "1" if auto else "",
+            "ROUTER_TEST_FABLE": "1" if fable else "",
             "PYTHONPATH": str(REPO / "bin"),
         }
     )
@@ -4623,9 +4650,9 @@ def test_a_planned_move_waits_for_the_workflow_in_flight(tmp_path):
     assert "wf_one" not in launches[1]["last"]
 
 
-def test_a_planned_auto_move_survives_the_wait_for_a_workflow_and_is_made_once(tmp_path):
+def test_a_planned_fable_move_survives_the_wait_for_a_workflow_and_is_made_once(tmp_path):
     events = _run_router_with_in_flight_workflow(
-        tmp_path, grace="60", finish_after="2", auto=True
+        tmp_path, grace="60", finish_after="2", fable=True
     )
 
     launches = [e for e in events if e["event"] == "launch"]
@@ -4704,7 +4731,8 @@ class TestRouterState:
 # the mode and keeps working for a while, or records a session limit and exits.
 _REMOVED_CWD_FAKE_CLAUDE = (
     "#!/usr/bin/env python3\n"
-    "import json, os, shutil, sys, time\n"
+    + _SWAP_MODE
+    + "import json, os, shutil, sys, time\n"
     "from datetime import datetime, timezone\n"
     "from pathlib import Path\n"
     "args = sys.argv[1:]\n"
@@ -4721,7 +4749,7 @@ _REMOVED_CWD_FAKE_CLAUDE = (
     "shutil.rmtree(os.getcwd())\n"
     "if os.environ.get('ROUTER_TEST_LIMIT_TEXT'):\n"
     "    # Unpinned, so the limit has another account to move to.\n"
-    "    (home / '.accounts' / 'mode.json').write_text(\n"
+    "    swap_mode(\n"
     "        json.dumps({'version': 2, 'mode': 'auto', 'global_generation': 1})\n"
     "    )\n"
     "    project = home / '.claude' / 'projects' / 'p'\n"
@@ -4732,7 +4760,7 @@ _REMOVED_CWD_FAKE_CLAUDE = (
     "        'message': {'content': [{'type': 'text', 'text': os.environ['ROUTER_TEST_LIMIT_TEXT']}]},\n"
     "    }) + '\\n')\n"
     "    sys.exit(0)\n"
-    "(home / '.accounts' / 'mode.json').write_text(\n"
+    "swap_mode(\n"
     "    json.dumps({'version': 2, 'mode': 'set', 'label': 'second', 'global_generation': 2})\n"
     ")\n"
     "time.sleep(1.5)\n"
@@ -4879,7 +4907,7 @@ def test_a_directory_removed_while_the_child_is_stopped_ends_the_move(
         tmp_path,
         str(uuid.uuid4()),
         3,
-        mode=lambda: ({"mode": "auto"}, (1, 1) if not polls else (2, 2)),
+        mode=lambda: _set_changed(polls),
         removed_on="stop",
     )
     monkeypatch.setattr(
@@ -4915,8 +4943,8 @@ def _auto_then_fable(polls):
     return ({"mode": "auto"}, (1, 1)) if not polls else ({"mode": "fable"}, (2, 2))
 
 
-def _auto_changed(polls):
-    return ({"mode": "auto"}, (1, 1) if not polls else (2, 2))
+def _set_changed(polls):
+    return ({"mode": "set", "label": "second"}, (1, 1) if not polls else (2, 2))
 
 
 # Each case drives one planning branch: (args, rendered model, mode, pick,
@@ -4931,10 +4959,10 @@ PLANNED_MOVE_BRANCHES = {
         False,
         False,
     ),
-    "auto-change-on-fable": (
+    "set-change-on-fable": (
         ["--model", "fable"],
         "Fable 5",
-        _auto_changed,
+        _set_changed,
         lambda _polls, kw: None if kw.get("require_fable") else SECOND,
         None,
         False,

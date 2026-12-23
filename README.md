@@ -123,7 +123,7 @@ accounts status
 | Command | What it does |
 |---------|--------------|
 | `accounts status` | Mode and per-account 5-hour, weekly and Fable headroom |
-| `accounts auto` | Clear global and pane pins, then route supervised sessions to the freshest account |
+| `accounts auto` | Clear global and pane pins, then route each new session to the freshest account; running ones stay until theirs cannot carry them |
 | `accounts set <label>` | Force every supervised session onto `<label>` |
 | `accounts pane set <label>` | Pin only the current terminal pane |
 | `accounts fable` | Switch live supervised sessions to Fable while headroom is available |

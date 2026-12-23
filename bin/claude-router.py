@@ -1647,6 +1647,9 @@ def run_supervised(binary: str, args: list[str]) -> int:
                     newly_seen = mode_generation != planned_mode_generation
                     if mode_changed:
                         planned_mode_generation = mode_generation
+                        if newly_seen:
+                            # Each mode change gets its own wait for the work in flight.
+                            pending_since = None
                     waiting_mode_generation = None
                     if mode_changed and mode.get("mode") == "fable":
                         if newly_seen:
@@ -1692,7 +1695,8 @@ def run_supervised(binary: str, args: list[str]) -> int:
                         ):
                             applied_mode_generation = mode_generation
                             continue
-                    elif mode_changed and mode.get("mode") in ("auto", "set"):
+                    elif mode_changed and mode.get("mode") == "set":
+                        # auto is not here: it places new sessions and moves no running one.
                         next_model = model_override or current_model
                         next_override = model_override
                         next_profile = accounts.select_profile(
@@ -1823,8 +1827,8 @@ def run_supervised(binary: str, args: list[str]) -> int:
                         and not (session_id == stays_put and time.monotonic() < stays_put_until)
                     ):
                         # A session idle past its cache rebuilds its context on resume wherever it
-                        # runs, so it moves to where the work should go, quietly: a notice would be
-                        # a prompt, and a prompt is the rebuild the move otherwise never pays.
+                        # runs, so it leaves an account that is out for the day, quietly: a notice would
+                        # be a prompt, and a prompt is the rebuild the move otherwise never pays.
                         next_profile = accounts.select_profile(
                             avoid_labels={selected["label"]},
                             require_fable=False,

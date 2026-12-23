@@ -68,7 +68,7 @@ Run `/setup-statusline` first — both tools share `~/.claude/statusline.conf`.
 4. **Pick a mode:**
 
    ```bash
-   accounts auto           # route supervised sessions by general quota headroom
+   accounts auto           # route each new session by general quota headroom
    accounts fable          # switch live supervised sessions by Fable, weekly, and 5h headroom
    accounts set <label>    # force every supervised session to this account
    ```
@@ -103,7 +103,7 @@ ACCOUNTS_PIN=<label> accounts pick-env
 ## When routing misbehaves
 
 1. `accounts status` shows the mode and next selected account.
-2. `accounts auto` releases a persistent pin.
+2. `accounts auto` releases a persistent pin; sessions already running stay where they are.
 3. `accounts poll` refreshes the headroom board; `accounts refresh <label>`
    refreshes an expired access token.
 4. `accounts status` reports a forced `set` target even when its cached quota is

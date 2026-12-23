@@ -10,7 +10,7 @@ The setup-token vault remains separate for headless remote jobs.
 
 Router commands:
   set LABEL       force every supervised session onto LABEL
-  auto            route supervised sessions to the freshest account
+  auto            route each new session to the freshest account; running ones stay
   fable           run supervised sessions on Fable when headroom is available
   status / ls     mode + per-account 5h/7d/fable headroom, ⚠login flags
   poll / refresh  refresh the usage board / re-auth stale accounts (no browser)
@@ -82,6 +82,8 @@ TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"  # public Claude Code OAuth client (PKCE, no secret)
 STALE_AFTER_S = 3 * 3600
 SESSION_LIMIT_FALLBACK_S = 5 * 3600
+# How long past its reset a window reads as empty with no poll since: two polls of the 120s timer and a miss.
+REOPENED_S = 300.0
 NATIVE_DAEMON_MIN_VERSION = (2, 1, 220)
 NATIVE_REFRESH_WAIT_S = 5.0
 NATIVE_REFRESH_POLL_S = 0.1
@@ -633,22 +635,19 @@ def parse_iso(value: str | None) -> datetime | None:
         return None
 
 
-def effective_pcts(row: dict, now: datetime) -> dict:
+def effective_pcts(row: dict, now: datetime, reopened_s: float = REOPENED_S) -> dict:
     def eff(pct_key: str, reset_key: str) -> float | None:
         pct = row.get(pct_key)
         if pct is None:
             return None
         reset = parse_iso(row.get(reset_key))
         if reset is not None and now >= reset:
-            # A passed reset means the window is empty ONLY if we polled after
-            # it. A stale row (access token lapsed, so the poller skipped it and
-            # never advanced this reset) must NOT read as replenished — that
-            # showed false headroom and stranded switches onto spent accounts.
+            # Past reopened_s only a poll since the reset proves room: a row the poller skips (its
+            # access token lapsed) may have been spent again, and stranded switches onto it.
             last_seen = row.get("last_seen")
-            if last_seen is not None:
-                seen = datetime.fromtimestamp(last_seen, tz=timezone.utc)
-                if seen >= reset:
-                    return 0.0
+            polled_since = last_seen is not None and datetime.fromtimestamp(last_seen, tz=timezone.utc) >= reset
+            if polled_since or (now - reset).total_seconds() < reopened_s:
+                return 0.0
             return float(pct)
         return float(pct)
 
@@ -727,6 +726,16 @@ def merge_reset_rows(rows: dict[str, dict]) -> None:
         os.replace(tmp, RESETS_PATH)
 
 
+def limit_expires_at(reset: datetime | None, detected_at: float) -> float:
+    """When a limit a session was told of at DETECTED_AT ends: its window's reset. One read just after
+    the reset may belong to the window that ended, so it holds only for REOPENED_S past the reset."""
+    if reset is not None:
+        for moment in (reset.timestamp(), reset.timestamp() + REOPENED_S):
+            if moment > detected_at:
+                return moment
+    return detected_at + SESSION_LIMIT_FALLBACK_S
+
+
 def mark_session_limit(
     email: str,
     org_uuid: str,
@@ -738,11 +747,7 @@ def mark_session_limit(
         detected_at = time.time() if now_ts is None else now_ts
         row = resets_row(load_resets(), email, org_uuid)
         reset = parse_iso(row.get("five_hour_reset"))
-        expires_at = (
-            reset.timestamp()
-            if reset is not None and reset.timestamp() > detected_at
-            else detected_at + SESSION_LIMIT_FALLBACK_S
-        )
+        expires_at = limit_expires_at(reset, detected_at)
         limits = load_session_limits(detected_at)
         limits[key] = {
             "detected_at": detected_at,
@@ -765,11 +770,7 @@ def mark_fable_limit(
         detected_at = time.time() if now_ts is None else now_ts
         row = resets_row(load_resets(), email, org_uuid)
         reset = parse_iso(row.get("fable_reset"))
-        expires_at = (
-            reset.timestamp()
-            if reset is not None and reset.timestamp() > detected_at
-            else detected_at + SESSION_LIMIT_FALLBACK_S
-        )
+        expires_at = limit_expires_at(reset, detected_at)
         limits = load_session_limits(detected_at)
         limits[key] = {
             "detected_at": detected_at,
@@ -2084,7 +2085,9 @@ def has_five_hour_limit(row: dict) -> bool:
     return row.get("five_hour_pct") is not None or row.get("last_seen") is None
 
 
-def route_rows(blobs: dict, active_label: str | None, now_ts: float) -> list[dict]:
+def route_rows(
+    blobs: dict, active_label: str | None, now_ts: float, reopened_s: float = REOPENED_S
+) -> list[dict]:
     """One row per stored account: label, effective pcts (reset-aware, from the
     board the poll just refreshed), staleness of that estimate, whether its
     cred is expired, whether it's the live account. Sorted best-first: most
@@ -2097,7 +2100,7 @@ def route_rows(blobs: dict, active_label: str | None, now_ts: float) -> list[dic
     for label, e in (blobs.get("accounts") or {}).items():
         key = f"{e.get('email')}|{e.get('org_uuid')}"
         row = resets_row(resets, e.get("email"), e.get("org_uuid"))
-        effs = effective_pcts(row, now_utc())
+        effs = effective_pcts(row, now_utc(), reopened_s)
         five_hour_limited = has_five_hour_limit(row)
         if not five_hour_limited:
             effs["five_hour"] = 0.0
@@ -2419,6 +2422,7 @@ def pick_profile_route(
     *,
     require_fable: bool = False,
     force_pin: bool = False,
+    sessions: dict[str, int] | None = None,
 ) -> str | None:
     if force_pin and pin is not None:
         for row in rows:
@@ -2454,7 +2458,7 @@ def pick_profile_route(
         return row["label"]
     if require_fable:
         return None
-    return _most_headroom(ordered, excludes, require_fable=False)
+    return _most_headroom(ordered, excludes, require_fable=False, sessions=sessions)
 
 
 def _most_headroom(
@@ -2462,10 +2466,11 @@ def _most_headroom(
     excludes: set[str],
     *,
     require_fable: bool,
+    sessions: dict[str, int] | None = None,
 ) -> str | None:
     """Last resort when every account trips a ceiling: the one with the most
-    runway still beats refusing to route. Only genuinely walled accounts
-    (>= HARD_WALL_PCT on an axis they need) stay unpickable."""
+    runway per live session still beats refusing to route. Only genuinely walled
+    accounts (>= HARD_WALL_PCT on an axis they need) stay unpickable."""
 
     def usable(row: dict) -> bool:
         axes = [row["five_hour"], row["seven_day"]]
@@ -2486,7 +2491,8 @@ def _most_headroom(
     return min(
         candidates,
         key=lambda row: (
-            binding_pct(row["five_hour"], row["seven_day"]),
+            ((sessions or {}).get(row["label"], 0) + 1)
+            / (HARD_WALL_PCT - binding_pct(row["five_hour"], row["seven_day"])),
             row["fable"] if require_fable and row["fable"] is not None else 0.0,
             row["label"],
         ),
@@ -3804,12 +3810,13 @@ def _select_profile_once(
         leases = load_session_leases()
         order = route_order()
         pace = pacing_today(rows)
+        sessions = lease_counts(leases, lease_pid)
         rows = rank_profile_rows(
             rows,
             require_fable=prefer_fable,
             order=order,
             pace=pace,
-            sessions=lease_counts(leases, lease_pid),
+            sessions=sessions,
         )
         if prefer_fable and not require_fable:
             rows = _fable_first(rows, order)
@@ -3823,6 +3830,7 @@ def _select_profile_once(
                 pin,
                 require_fable=require_fable,
                 force_pin=force_pin,
+                sessions=sessions,
             )
             if picked is None:
                 break
@@ -3920,14 +3928,16 @@ def profile_general_exhausted(label: str) -> bool:
         return False
 
 
+def _running_row(label: str) -> dict | None:
+    """LABEL's row as a session running there reads it: a window past its reset is no wall however old
+    the last poll, since the session's own 429 marks the next one."""
+    rows = route_rows(load_blobs(), label, time.time(), float("inf"))
+    return next((row for row in rows if row["label"] == label), None)
+
+
 def profile_session_limit_reached(label: str) -> bool:
     try:
-        rows = route_rows(load_blobs(), label, time.time())
-        row = next(
-            (candidate for candidate in rows if candidate["label"] == label),
-            None,
-        )
-        # Last-observed 100% on either rate window stays unsafe until a post-reset poll proves headroom.
+        row = _running_row(label)
         return bool(row and _at_hard_limit(row["five_hour"], row["seven_day"]))
     except Exception:
         return False
@@ -3936,8 +3946,7 @@ def profile_session_limit_reached(label: str) -> bool:
 def profile_fable_limit_reached(label: str) -> bool:
     """The Fable window is spent; a Fable session kept here bills extra usage."""
     try:
-        rows = route_rows(load_blobs(), label, time.time())
-        row = next((candidate for candidate in rows if candidate["label"] == label), None)
+        row = _running_row(label)
         return bool(row and _at_hard_limit(row["fable"]))
     except Exception:
         return False
@@ -3993,8 +4002,7 @@ def profile_near_wall(label: str) -> bool:
     means something is wrong and guessing is worse than staying.
     """
     try:
-        rows = route_rows(load_blobs(), label, time.time())
-        row = next((candidate for candidate in rows if candidate["label"] == label), None)
+        row = _running_row(label)
         return bool(
             row
             and not row.get("stale")
@@ -4087,6 +4095,7 @@ def handoff_target(
                 pin,
                 require_fable=require_fable,
                 force_pin=force_pin,
+                sessions=sessions,
             )
             if target is None:
                 continue
@@ -4100,22 +4109,13 @@ def handoff_target(
 
 
 def rehome_wanted(label: str) -> bool:
-    """Whether a session on LABEL whose prompt cache has gone cold should move: its account takes no
-    new work now, or a paced account takes work while LABEL is not one of them. A cold session's move
-    rebuilds nothing a resume on LABEL would not, so this is how work returns to a team account whose
-    window has reopened."""
+    """Whether a session on LABEL whose prompt cache has gone cold should move: LABEL is excluded, its
+    login or plan is dead, or it is paced and past its share of today. Another account opening up
+    takes new sessions, never this one."""
     try:
         rows = route_rows(load_blobs(), label, time.time())
-        pace = pacing_today(rows)
-        current = next((row for row in rows if row["label"] == label), None)
-        if current is None:
-            return False
-        if label in excluded_labels() | pacing_excludes(pace) or not takes_general_work(current):
-            return True
-        if pace is None:
-            return False
-        sessions = lease_counts(load_session_leases())
-        return not pace.leads(current) and any(leads_now(pace, row, sessions) for row in rows if row["label"] != label)
+        dead = {row["label"] for row in rows if row["expired"]}
+        return label in dead | excluded_labels() | pacing_excludes(pacing_today(rows))
     except Exception:
         return False
 
@@ -4244,20 +4244,22 @@ def cmd_set(args) -> None:
 
 
 def cmd_auto(_args) -> None:
-    """Route supervised sessions to the freshest account."""
+    """Route each new session to the freshest account; running ones stay where they are."""
     blobs = load_blobs()
     blocked_labels = sync_profile_credentials(blobs, persist=False)
     rows = [
         row for row in route_rows(blobs, None, time.time()) if row["label"] not in blocked_labels
     ]
     pace = pacing_today(rows)
+    sessions = lease_counts(load_session_leases())
     pick = pick_profile_route(
-        rank_profile_rows(rows, pace=pace, sessions=lease_counts(load_session_leases())),
+        rank_profile_rows(rows, pace=pace, sessions=sessions),
         excluded_labels() | pacing_excludes(pace),
         None,
+        sessions=sessions,
     )
     save_mode("auto", None)
-    print("AUTO — supervised sessions use the freshest safe account")
+    print("AUTO — new sessions use the freshest safe account; running ones stay until theirs cannot carry them")
     print(f"  next: {pick or '(none free)'}")
 
 
@@ -4272,8 +4274,9 @@ def cmd_fable(_args) -> None:
     excludes = excluded_labels() | pacing_excludes(pace)
     order = route_order()
     rows = in_route_order(rows, order)
+    sessions = lease_counts(load_session_leases())
     if pace is not None:
-        rows = paced_first(rows, pace, lease_counts(load_session_leases()))
+        rows = paced_first(rows, pace, sessions)
     usable = sorted(
         (
             r
@@ -4289,7 +4292,7 @@ def cmd_fable(_args) -> None:
     if not usable:
         print(
             "  no Fable headroom anywhere right now — "
-            f"routing normally (next {pick_profile_route(rows, excludes, None) or '(none free)'})"
+            f"routing normally (next {pick_profile_route(rows, excludes, None, sessions=sessions) or '(none free)'})"
         )
     else:
         best = usable[0]
@@ -4442,6 +4445,7 @@ def _status_board() -> tuple[list[dict], Pace | None, list[str]]:
 def _next_routes(rows: list[dict], pace: Pace | None, order: list[str]) -> tuple[str, str | None, str | None]:
     """The routing mode as status names it, and the accounts it gives general and Fable work next."""
     mode = load_mode()
+    sessions = lease_counts(load_session_leases())
     excludes = excluded_labels() | pacing_excludes(pace)
     ordered = rows
     pin = None
@@ -4456,7 +4460,7 @@ def _next_routes(rows: list[dict], pace: Pace | None, order: list[str]) -> tuple
         ordered = _fable_first(rows, order)
     else:
         tag = "AUTO"
-    general = pick_profile_route(ordered, excludes, pin, force_pin=force_pin)
+    general = pick_profile_route(ordered, excludes, pin, force_pin=force_pin, sessions=sessions)
     fable = pick_profile_route(ordered, excludes, pin, require_fable=True, force_pin=force_pin)
     return tag, general, fable
 
@@ -4656,7 +4660,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser(
         "auto",
-        help="route supervised sessions to the freshest account",
+        help="route each new session to the freshest account; running ones stay",
     ).set_defaults(fn=cmd_auto)
     sub.add_parser(
         "fable", help="run supervised sessions on Fable when headroom is available"
