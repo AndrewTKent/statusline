@@ -23,6 +23,8 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC and SPEC.loader
 claude_router = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(claude_router)
+# Kept from before the harness below stubs it.
+TRANSCRIPT_PATH = claude_router.session_transcript_path
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +33,7 @@ def ignore_host_conf(monkeypatch):
     monkeypatch.setenv("ACCOUNTS_HARD_SESSION_LIMIT", "0")
     monkeypatch.setenv("ACCOUNTS_HANDOFF_NOTICE", "0")
     monkeypatch.setenv("ACCOUNTS_HOLD_FOR_RESET", "0")
+    monkeypatch.delenv("PHOTON_HANDOFF_DIR", raising=False)
 
 
 @pytest.mark.parametrize(
@@ -3196,6 +3199,15 @@ def test_accounts_pin_is_launch_only_for_a_live_supervisor(monkeypatch):
     assert "ACCOUNTS_PIN" not in os.environ
 
 
+def owned_by(org, account="someone", via="login"):
+    return {
+        "type": "session-owner",
+        "accountUuid": account,
+        "organizationUuid": org,
+        **({"via": via} if via else {}),
+    }
+
+
 FIRST = {"profile": "/p/first", "label": "first", "email": "first@x", "org_uuid": "o1"}
 SECOND = {"profile": "/p/second", "label": "second", "email": "second@x", "org_uuid": "o2"}
 
@@ -3350,26 +3362,28 @@ def test_a_handoff_lands_on_the_account_the_departing_pick_chose(
 
 
 @pytest.mark.parametrize(
-    ("idle_s", "subagent_idle_s", "wanted", "shells", "workflows", "moves"),
+    ("idle_s", "subagent_idle_s", "wanted", "shells", "workflows", "org", "moves"),
     [
-        (7200, None, True, [], [], True),
-        (7200, 600, True, [], [], False),
-        (7200, None, False, [], [], False),
-        (7200, None, True, [{"pid": 7, "task": "t", "output": "/o"}], [], False),
-        (7200, None, True, [], [{"run_id": "r", "script_path": "/s"}], False),
+        (7200, None, True, [], [], "o2", True),
+        (7200, 600, True, [], [], "o2", False),
+        (7200, None, False, [], [], "o2", False),
+        (7200, None, True, [{"pid": 7, "task": "t", "output": "/o"}], [], "o2", False),
+        (7200, None, True, [], [{"run_id": "r", "script_path": "/s"}], "o2", False),
+        (7200, None, True, [], [], "o1", False),
     ],
-    ids=["cold", "subagent-warm", "where-it-should-be", "shell-running", "workflow-in-flight"],
+    ids=["cold", "subagent-warm", "where-it-should-be", "shell-running", "workflow-in-flight", "no-copy"],
 )
 def test_a_session_idle_past_its_cache_moves_quietly_to_where_work_should_go(
-    monkeypatch, tmp_path, idle_s, subagent_idle_s, wanted, shells, workflows, moves
+    monkeypatch, tmp_path, idle_s, subagent_idle_s, wanted, shells, workflows, org, moves
 ):
     session_id = str(uuid.uuid4())
     launches, handoffs, _polls = _fallback_harness(
         monkeypatch, session_id, {"mode": "auto", "label": None}, ticks=3
     )
     transcript = tmp_path / f"{session_id}.jsonl"
-    transcript.write_text('{"type": "user"}\n')
+    transcript.write_text(json.dumps(owned_by(org)) + "\n")
     os.utime(transcript, (time.time() - idle_s, time.time() - idle_s))
+    monkeypatch.setattr(claude_router, "copy_session", lambda *_: "a-copy")
     if subagent_idle_s is not None:
         subagent = tmp_path / session_id / "subagents" / "agent.jsonl"
         subagent.parent.mkdir(parents=True)
@@ -3397,7 +3411,43 @@ def test_a_session_idle_past_its_cache_moves_quietly_to_where_work_should_go(
     assert labels == (["first", "second"] if moves else ["first"])
     if moves:
         # Resumed with no prompt: a notice would be the context rebuild the move otherwise never pays.
-        assert launches[1][0][-2:] == ["--resume", session_id]
+        assert launches[1][0][-2:] == ["--resume", "a-copy"]
+
+
+def test_a_quiet_move_refused_once_is_looked_for_again_later(monkeypatch, tmp_path):
+    session_id = str(uuid.uuid4())
+    launches, _handoffs, _polls = _fallback_harness(
+        monkeypatch, session_id, {"mode": "auto", "label": None}, ticks=4
+    )
+    transcript = tmp_path / f"{session_id}.jsonl"
+    transcript.write_text(json.dumps(owned_by("o2")) + "\n")
+    os.utime(transcript, (time.time() - 7200, time.time() - 7200))
+    monkeypatch.setattr(claude_router, "session_transcript_path", lambda _c: transcript)
+    monkeypatch.setattr(claude_router, "copy_session", lambda *_: "a-copy")
+    clock = [1000.0]
+    monkeypatch.setattr(claude_router.time, "monotonic", lambda: clock[0])
+    asked = []
+
+    def select(**kw):
+        if not kw.get("depart_from"):
+            return FIRST
+        asked.append(clock[0])
+        return {1: {**SECOND, "org_uuid": "o3"}, 2: SECOND}.get(len(asked))
+
+    monkeypatch.setattr(claude_router.accounts, "select_profile", select)
+    monkeypatch.setattr(claude_router.accounts, "profile_near_wall", lambda _l: False)
+    monkeypatch.setattr(claude_router.accounts, "rehome_wanted", lambda _l: True)
+    monkeypatch.setattr(claude_router, "background_shells", lambda _pid: [])
+    monkeypatch.setattr(claude_router, "in_flight_workflows", lambda _s: [])
+    monkeypatch.setattr(claude_router.time, "sleep", lambda _s: clock.__setitem__(0, clock[0] + 1000))
+    monkeypatch.setattr(
+        claude_router, "read_router_state", lambda _p: {"session_id": session_id, "model": "Opus 5"}
+    )
+
+    assert claude_router.run_supervised("/real/claude", []) == 0
+
+    assert [launch[1]["env"]["ACCOUNTS_ROUTED_LABEL"] for launch in launches] == ["first", "second"]
+    assert asked[:2] == [2000.0, 4000.0]
 
 
 def test_board_polled_fable_exhaustion_on_the_current_account_keeps_the_child_running(
@@ -5330,3 +5380,187 @@ def test_the_supervisor_reloads_routing_only_after_a_reinstall(monkeypatch):
     assert reloads == []
     assert claude_router.reload_accounts_on_install(1.0) == 2.0
     assert reloads == [claude_router.accounts]
+
+
+TEAM, OTHER_TEAM = "org-team", "org-other-team"
+MAX, OTHER_MAX = "org-max", "org-other-max"
+OLD, ORIGIN = "0" * 8 + "-1111-4111-8111-" + "0" * 12, "0" * 8 + "-2222-4222-8222-" + "0" * 12
+RUN = {"run_id": "wf_1", "script_path": "/s.js"}
+
+
+class TestAnAccountMove:
+    """What a session resumed on an account that does not own it is launched as."""
+
+    @pytest.fixture
+    def resume(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        projects = tmp_path / ".claude" / "projects" / "-work"
+        projects.mkdir(parents=True)
+        lane = tmp_path / "handoffs" / "lane"
+        lane.mkdir(parents=True)
+        (lane / "brief.md").write_text("Fix the widget.\n")
+        monkeypatch.setenv("PHOTON_HANDOFF_DIR", str(lane))
+        profile = tmp_path / "profile"
+        profile.mkdir()
+        types = {
+            TEAM: "claude_team",
+            OTHER_TEAM: "claude_team",
+            MAX: "claude_max",
+            OTHER_MAX: "claude_max",
+            None: "claude_team",
+        }
+        monkeypatch.setattr(
+            claude_router.accounts,
+            "load_blobs",
+            lambda: {"accounts": {o: {"org_uuid": o, "org_type": t} for o, t in types.items()}},
+        )
+        # The run the notice names has ended by the time the session is launched again.
+        monkeypatch.setattr(claude_router, "in_flight_workflows", lambda _s: [])
+
+        def run(target, transcripts, copies=True, flag="--resume"):
+            for session_id, rows in transcripts.items():
+                (projects / f"{session_id}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            owner = {"accountUuid": "target", "organizationUuid": target}
+            (profile / ".claude.json").write_text(json.dumps({"oauthAccount": owner}))
+            selected = {"profile": str(profile), "label": "x", "email": "x@x", "org_uuid": target}
+            launches, _handoffs, _polls = _fallback_harness(
+                monkeypatch, OLD, {"mode": "auto", "label": None}, ticks=0
+            )
+            monkeypatch.setattr(claude_router.accounts, "select_profile", lambda **_kw: selected)
+            monkeypatch.setattr(claude_router, "initial_session_args", lambda args: (args, OLD))
+            monkeypatch.setattr(claude_router, "read_router_state", lambda _p: {})
+            monkeypatch.setattr(claude_router, "session_transcript_path", TRANSCRIPT_PATH)
+            forks = []
+
+            def fork(command, **kwargs):
+                forks.append(command)
+                assert kwargs["env"]["CLAUDE_CONFIG_DIR"] == str(profile)
+                copy_id = claude_router.option_value(command, "--session-id")
+                (projects / f"{copy_id}.jsonl").write_text(json.dumps(owned_by(target)) + "\n")
+                if not copies:
+                    raise subprocess.TimeoutExpired(command, 1)
+
+            monkeypatch.setattr(claude_router.subprocess, "run", fork)
+            said = "Moved." + claude_router.resume_hint([RUN]) + " " + claude_router.WAIT_IF_IDLE
+            assert claude_router.run_supervised("/real/claude", [flag, OLD, said]) == 0
+            return launches[0][0], forks, said
+
+        return run
+
+    @staticmethod
+    def assert_copied(resumed):
+        command, forks, _said = resumed
+        assert claude_router.option_value(forks[0], "--resume") == OLD
+        assert "--allow-account-switch" in forks[0] and "--fork-session" in forks[0]
+        assert command[-3:-1] == ["--resume", claude_router.option_value(forks[0], "--session-id")]
+
+    @staticmethod
+    def assert_fresh(resumed):
+        command, forks, _said = resumed
+        assert forks == []
+        assert "--resume" not in command
+        assert claude_router.option_value(command, "--session-id") not in (None, OLD)
+        assert command[-1].endswith("Fix the widget.")
+
+    def test_within_one_organization_is_a_copy(self, resume):
+        self.assert_copied(resume(TEAM, {OLD: [owned_by(TEAM)]}))
+
+    def test_a_session_resumed_by_the_short_flag_is_a_copy_too(self, resume):
+        self.assert_copied(resume(TEAM, {OLD: [owned_by(TEAM)]}, flag="-r"))
+
+    def test_from_a_team_to_a_max_account_is_a_copy(self, resume):
+        self.assert_copied(resume(MAX, {OLD: [owned_by(TEAM)]}))
+
+    def test_between_two_teams_starts_fresh(self, resume):
+        self.assert_fresh(resume(OTHER_TEAM, {OLD: [owned_by(TEAM)]}))
+
+    @pytest.mark.parametrize("target", [TEAM, OTHER_MAX])
+    def test_off_a_max_account_starts_fresh(self, resume, target):
+        self.assert_fresh(resume(target, {OLD: [owned_by(MAX)]}))
+
+    def test_a_team_session_that_ran_on_max_in_between_starts_fresh(self, resume):
+        self.assert_fresh(resume(TEAM, {OLD: [owned_by(TEAM), owned_by(MAX), owned_by(TEAM)]}))
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            {"type": "user", "forkedFrom": {"sessionId": ORIGIN}},
+            {"type": "user", "session_id": ORIGIN},
+            {"type": "assistant", "requestSessionId": ORIGIN},
+            {"type": "derived-from", "sessions": [{"id": ORIGIN, "via": "fork"}]},
+        ],
+        ids=["forked-from", "session-id", "request-session-id", "derived-from"],
+    )
+    def test_a_copy_of_a_session_that_ran_on_max_starts_fresh(self, resume, row):
+        self.assert_fresh(resume(TEAM, {OLD: [owned_by(TEAM), row], ORIGIN: [owned_by(MAX)]}))
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            [{"type": "user"}],
+            [owned_by(TEAM), owned_by(None)],
+            [owned_by(TEAM, via=None), owned_by(TEAM)],
+            [owned_by(TEAM), {"type": "user", "forkedFrom": {"sessionId": ORIGIN}}],
+        ],
+        ids=["no-owner", "no-organization", "owner-from-before-moves-were-recorded", "origin-gone"],
+    )
+    def test_an_owner_that_cannot_be_read_starts_fresh(self, resume, rows):
+        self.assert_fresh(resume(MAX, {OLD: rows}))
+
+    @pytest.mark.parametrize("earlier", [owned_by(MAX), owned_by(MAX, via=None)], ids=["read", "unreadable"])
+    def test_the_account_that_owns_it_resumes_it_as_it_is(self, resume, earlier):
+        command, forks, said = resume(TEAM, {OLD: [earlier, owned_by(TEAM, account="target")]})
+        assert forks == []
+        assert command[1:4] == ["--resume", OLD, said]
+
+    def test_a_copy_that_fails_leaves_the_question_to_a_person(self, resume, tmp_path):
+        command, _forks, said = resume(TEAM, {OLD: [owned_by(TEAM)]}, copies=False)
+        assert command[1:4] == ["--resume", OLD, said]
+        assert [path.stem for path in tmp_path.glob(".claude/projects/*/*.jsonl")] == [OLD]
+
+    def test_outside_a_lane_nothing_starts_fresh(self, resume, monkeypatch):
+        monkeypatch.delenv("PHOTON_HANDOFF_DIR")
+        command, _forks, said = resume(TEAM, {OLD: [owned_by(MAX)]})
+        assert command[1:4] == ["--resume", OLD, said]
+
+    @pytest.mark.parametrize("owner", [TEAM, MAX], ids=["copied", "fresh"])
+    def test_the_lane_is_told_its_agents_are_dead_and_offered_no_resume(self, resume, owner):
+        command, _forks, _said = resume(TEAM, {OLD: [owned_by(owner)]})
+        assert claude_router.DEAD_WORK_NOTICE in command[-1]
+        assert claude_router.resume_hint([RUN]) not in command[-1]
+
+    def test_a_fresh_lane_reads_its_notes_and_is_not_told_to_wait(self, resume):
+        command, _forks, _said = resume(TEAM, {OLD: [owned_by(MAX)]})
+        for name in ("progress.md", "pr/", "inbox/", "git log", "git status"):
+            assert name in command[-1]
+        assert claude_router.WAIT_IF_IDLE not in command[-1]
+
+    def test_a_lane_that_has_reported_is_not_sent_its_brief_again(self, resume, tmp_path):
+        (tmp_path / "handoffs" / "lane" / "report.md").write_text("status: done\n")
+        command, _forks, _said = resume(TEAM, {OLD: [owned_by(MAX)]})
+        assert claude_router.REPORTED_NOTICE in command[-1]
+        assert command[-1].endswith(claude_router.WAIT_IF_IDLE)
+
+    def test_a_fresh_lane_moved_before_its_first_turn_keeps_its_brief(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("PHOTON_HANDOFF_DIR", str(tmp_path))
+        (tmp_path / "brief.md").write_text("Fix the widget.\n")
+        projects = tmp_path / ".claude" / "projects" / "-work"
+        projects.mkdir(parents=True)
+        (projects / f"{OLD}.jsonl").write_text(json.dumps(owned_by(MAX)) + "\n")
+        launches, _handoffs, _polls = _fallback_harness(monkeypatch, OLD, {"mode": "auto", "label": None}, ticks=3)
+        monkeypatch.setattr(claude_router, "initial_session_args", lambda args: (args, OLD))
+        monkeypatch.setattr(claude_router, "session_transcript_path", TRANSCRIPT_PATH)
+        monkeypatch.setattr(
+            claude_router.accounts,
+            "select_profile",
+            lambda **kw: {"first": SECOND}.get(kw["depart_from"]) if kw.get("depart_from") else FIRST,
+        )
+        monkeypatch.setattr(claude_router.accounts, "profile_near_wall", lambda _l: True)
+        monkeypatch.setattr(claude_router, "read_router_state", lambda _p: {"model": "Opus 5"})
+
+        assert claude_router.run_supervised("/real/claude", ["--resume", OLD, "Power-off."]) == 0
+
+        first, second = (launch[0] for launch in launches)
+        assert any(arg.endswith("Fix the widget.") for arg in second)
+        assert claude_router.option_value(second, "--session-id") == claude_router.option_value(first, "--session-id")

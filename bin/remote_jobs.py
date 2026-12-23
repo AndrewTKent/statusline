@@ -81,6 +81,9 @@ CODEX_USAGE = Path(".codex-accounts") / "usage.json"
 CODEX_WALL_PCT = 100.0
 # The pane reader agent-workflows installs beside the lanes; the box's lane watch reads panes with it too.
 PANE_READER = "lane-pane.sh"
+# How long a lane's Claude may show a screen the pane reader cannot name before it counts as a prompt:
+# long enough to start or repaint, short enough that its owner hears within minutes.
+UNREAD_SCREEN_S = 120
 ROUTER_STATE = re.compile(r"account-router-(\d+)\.json")
 WORKFLOW_NAME = re.compile(r"name:\s*['\"]([^'\"]+)['\"]")
 SCRIPT_HEAD_BYTES = 2048
@@ -91,7 +94,7 @@ PUBLISH_BUDGET_S = 20
 NO_TMUX_SERVER = re.compile(r"no server running on |error connecting to .* \(No such file or directory\)")
 # What a lane keeps from the last publish while a read its state depends on fails.
 CARRIED_FIELDS = (
-    "state", "held_until", "queue_position", "after", "quota", "account",
+    "state", "unread_since", "held_until", "queue_position", "after", "quota", "account",
     "handoffs", "handoffs_last_hour", "workflows",
 )
 PROC = Path("/proc")
@@ -896,6 +899,7 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
     codex = machine.codex.get(slug) or (orphan if orphaned_codex else None)
     # A lane sent again under the same slug starts over: only this send's session counts.
     started = bool(sent_at) and as_int(previous.get("started")) == sent_at
+    unread_since = 0
     # None until a read settles it: a report that could not be read leaves it there.
     state = report
     if report is None and "report" not in failed:
@@ -912,7 +916,10 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
                 state = session_state(router, queued, after, codex is not None, quota)
             if state == "running":
                 pane = attempt(failed, "pane", lambda: pane_state(slug), "")
-                state = None if failed else "prompt" if pane == "prompt" else state
+                if pane == "other" and router:
+                    unread_since = as_int(previous.get("unread_since")) or int(now)
+                unread = unread_since and now - unread_since >= UNREAD_SCREEN_S
+                state = None if failed else "prompt" if pane == "prompt" or unread else state
     if state == "gone" and not started and now - sent_at < LAUNCH_WINDOW_S:
         state = "starting"
     if state == "waiting" and quota:
@@ -925,6 +932,7 @@ def job_row(directory: Path, machine: Machine, previous: dict, now: float) -> di
         "state": state,
         "stale_since": 0,
         "reads_failed": [],
+        "unread_since": unread_since,
         "held_until": as_int(router.get("held_until")),
         "queue_position": machine.queue.index(slug) + 1 if queued else 0,
         "after": after,
