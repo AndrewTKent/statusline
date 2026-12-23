@@ -297,7 +297,9 @@ left before the weekly reset".
   or when a paced account leads for new work and its own does not, such as a
   team account whose five-hour window has reopened while the session sits on
   a Max one. It moves to the account a handoff would pick, with no prompt, so
-  it resumes idle; one with a background shell or a Workflow in flight stays.
+  it resumes idle; one with a background shell or a Workflow in flight stays,
+  and so does one that could not go on there as a copy (below), which is looked
+  at again after half an hour.
   Warm sessions are never moved to rebalance, so work returns to a reopened
   window through new launches and cold sessions, a few at a time. Andrew,
   2026-12-17 1:43pm PST: "also switching all the time feels insane too",
@@ -517,6 +519,9 @@ files.
   blocked's red; `status: stopped` is what `handoff.sh stop` writes). A report whose
   status line says `working`, or that has none, has not reported, and the job
   reads by its session as before. It is `gone` otherwise. A wedged session cannot claim to be healthy.
+- **A Claude screen the pane reader cannot name for two minutes reads as `prompt`.**
+  A question Claude Code asks before it starts is such a screen when its wording is
+  new, and a lane waiting at one is not working.
 - **A session outliving its router reads as `gone`, not `running`.** The router
   writes `/tmp/claude/account-router-<pid>.json` from launch, and that file
   outlives the process. The file is live only while the pid in its name runs a
@@ -630,6 +635,23 @@ carries a first message naming the accounts, the reason, and what was lost, so
 an unattended session can restart what was in flight.
 `ACCOUNTS_HANDOFF_NOTICE=0` turns it off; the setting is read at each handoff. A
 session with no transcript to resume never gets one.
+
+Claude Code asks a person before it resumes a session on an account that does not
+own it, so the supervisor settles that before the relaunch. It reads the owners
+Claude Code recorded in the session's transcript and in every session it was copied
+from, and compares their organizations, never account names, with the target's:
+
+| Move | What happens |
+|---|---|
+| To the account that owns it now | resumes as it is |
+| Within one organization | goes on as a copy under a new session id |
+| From a team to a Max account | goes on as a copy |
+| Any other, or an owner that cannot be read | a lane (`PHOTON_HANDOFF_DIR` set) starts fresh from its `brief.md`, told to read its notes, `git log` and `git status` first; any other session shows Claude Code's question |
+
+A session that ever ran on a Max account is therefore never copied to a team. The
+original transcript is left as it was, and the first message says that every agent
+and Workflow the session was running is dead. A copy that fails shows the question.
+A lane that starts fresh after it has reported is told so and waits, without its brief.
 
 The stop ends the Claude process alone. Claude Code's own exit, on the SIGTERM a
 graceful stop sends, kills every background shell the session started, builds

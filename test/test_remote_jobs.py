@@ -492,6 +492,42 @@ class TestState:
 
         assert only_job(remote_jobs.build(2000.0))["state"] == expected
 
+    def test_a_claude_screen_nobody_can_name_becomes_a_prompt_within_minutes(self, box, monkeypatch):
+        write_job(box)
+        write_router_state(box, "s-1")
+        pane_reader_says(monkeypatch, "other")
+
+        states = []
+        for now in (2000.0, 2030.0, 2120.0):
+            payload = remote_jobs.build(now)
+            remote_jobs.write_atomic(box / "handoffs" / "jobs.json", payload)
+            states.append(only_job(payload)["state"])
+
+        assert states == ["running", "running", "prompt"]
+
+    def test_a_failed_read_does_not_start_the_wait_on_a_screen_again(self, box, monkeypatch):
+        write_job(box)
+        write_router_state(box, "s-1")
+        pane_reader_says(monkeypatch, "other")
+        previous = {"unread_since": 1000, "state": "prompt"}
+        monkeypatch.setattr(remote_jobs, "published_jobs", lambda: {"demo": previous})
+
+        def fails(_path):
+            raise remote_jobs.ReadFailed("report")
+
+        monkeypatch.setattr(remote_jobs, "report_status", fails)
+
+        assert only_job(remote_jobs.build(2000.0))["unread_since"] == 1000
+
+    def test_a_codex_pass_is_no_screen_to_name(self, box, monkeypatch):
+        write_job(box)
+        write_process(box, 102, PANE, "codex")
+        pane_reader_says(monkeypatch, "other")
+        previous = {"unread_since": 1000, "state": "running"}
+        monkeypatch.setattr(remote_jobs, "published_jobs", lambda: {"demo": previous})
+
+        assert only_job(remote_jobs.build(2000.0))["state"] == "running"
+
     def test_a_report_wins_over_a_dialog_still_on_its_pane(self, box, monkeypatch):
         directory = write_job(box)
         (directory / "report.md").write_text("status: done\n")

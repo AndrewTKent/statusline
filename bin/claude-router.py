@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 import accounts
+import remote_jobs
 
 
 PASSTHROUGH_COMMANDS = {
@@ -45,11 +46,12 @@ LEGACY_DEFAULT_SESSION_NAMES = {" ", "\u2063"}
 ULTRACODE_ENV = "CLAUDE_ROUTER_ULTRACODE"
 SESSION_LIMIT_TEXT = "You've hit your session limit"
 FABLE_LIMIT_TEXT = "You've reached your Fable 5 limit."
+# Ends every relaunch notice, handoff.sh's too.
+WAIT_IF_IDLE = "Check what was in flight and relaunch it; if nothing was, reply in one line and wait."
 HANDOFF_NOTICE = (
     "The account router moved this session from {old} to {new} ({reason})."
     " The previous process was stopped: any in-process workflow or subagent it"
-    " owned is gone. Check what was in flight and relaunch it; if nothing was,"
-    " reply in one line and wait."
+    " owned is gone. " + WAIT_IF_IDLE
 )
 HANDOFF_GRACE_S = 1800
 # Enough moves for the jobs board to count an hour of them on a lane bouncing between walled accounts.
@@ -63,6 +65,29 @@ LEFT_RUNNING_HINT = (
     " stopped and sends no completion notice for them, so read each output file and"
     " check its pid rather than starting it again."
 )
+DEAD_WORK_NOTICE = (
+    "Any review loop, workflow or agent it was running is dead, and none can be"
+    " resumed by its run id here. Start again only what has no written result."
+)
+COPIED_NOTICE = (
+    "The session moved to another account, so it goes on here as a copy of {old}"
+    " under a new id. What its workflows and agents had written is under {dir}. "
+    + DEAD_WORK_NOTICE
+)
+FRESH_NOTICE = (
+    "This lane started fresh: its session moved to another account and could not"
+    " be copied there, so nothing of its conversation is here. Uncommitted work is"
+    " still in the worktree. Before anything else read progress.md, pr/ and inbox/"
+    " (inbox/read/ too) in {handoff_dir}, then git log and git status, and go on"
+    " from there. " + DEAD_WORK_NOTICE
+)
+REPORTED_NOTICE = (
+    "This lane has already reported: read report.md there too, and do no more of"
+    " brief.md unless a message asks for it."
+)
+COPY_TIMEOUT_S = 120
+# How long an idle session whose quiet move could not be a copy is left before another is looked for.
+QUIET_MOVE_RETRY_S = 1800.0
 HANDOFF_REASONS = {
     "session": "session limit",
     "fable": "fable limit",
@@ -71,8 +96,7 @@ HANDOFF_REASONS = {
 HOLD_NOTICE = (
     "The account router held this session from {start} to {end} because no"
     " account had quota left ({reason}). The previous process was stopped: any"
-    " in-process workflow or subagent it owned is gone. Check what was in flight"
-    " and relaunch it; if nothing was, reply in one line and wait."
+    " in-process workflow or subagent it owned is gone. " + WAIT_IF_IDLE
 )
 HOLD_LAUNCH_REASON = "no account has quota for this model"
 # Wake after the reset, not on it: the usage API lags the window by a minute or so.
@@ -684,6 +708,160 @@ def handoff_session_args(
     return launch_args
 
 
+def session_owners(session_id: str) -> list[tuple[str, str]] | None:
+    """The (account, organization) ids that owned the session and every session it was copied
+    from, the current owner last; None when any of them cannot be read."""
+    owners: list[tuple[str, str]] = []
+    pending, seen = [session_id], set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        transcript = session_transcript_path(current)
+        try:
+            lines = transcript.read_text(errors="replace").splitlines() if transcript else []
+        except OSError:
+            return None
+        found = []
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            if row.get("type") == "session-owner":
+                # One with no "via" is from a Claude Code that moved a session between
+                # accounts without recording it, so it does not say who else owned it.
+                owner = (row.get("accountUuid"), row.get("organizationUuid"))
+                if not (row.get("via") and all(owner)):
+                    return None
+                found.append(owner)
+            # Each way Claude Code copies a session names the original in its own field.
+            origins = {
+                row.get("session_id"),
+                row.get("requestSessionId"),
+                (row.get("forkedFrom") or {}).get("sessionId"),
+            }
+            if row.get("type") == "derived-from":
+                origins.update(source.get("id") for source in row.get("sessions", []))
+            pending.extend(origins - {None, ""} - seen)
+        if not found:
+            return None
+        owners = found + owners
+    return owners
+
+
+def may_copy(owners: list[tuple[str, str]] | None, target_org: str) -> bool:
+    """A session is copied within its own organization, and from a team to a Max account; one
+    that ever ran on a Max account is never copied to a team."""
+    if not owners or not target_org:
+        return False
+    org_types = {
+        entry.get("org_uuid"): entry.get("org_type")
+        for entry in accounts.load_blobs().get("accounts", {}).values()
+    }
+    others = {org for _, org in owners} - {target_org}
+    return not others or (
+        org_types.get(target_org) == "claude_max"
+        and all(org_types.get(org) == "claude_team" for org in others)
+    )
+
+
+def owns_session(profile: str, transcript: Path) -> bool:
+    """Whether the profile's account is the session's latest owner, whoever owned it before."""
+    try:
+        account = json.loads((Path(profile) / ".claude.json").read_text())["oauthAccount"]
+        lines = transcript.read_text(errors="replace").splitlines()
+        rows = (json.loads(line) for line in reversed(lines) if '"session-owner"' in line)
+        owner = next(row for row in rows if row.get("type") == "session-owner")
+        return (owner["accountUuid"], owner["organizationUuid"]) == (
+            account["accountUuid"],
+            account["organizationUuid"],
+        )
+    except (OSError, ValueError, LookupError, TypeError, StopIteration):
+        return False
+
+
+def copy_session(binary: str, session_id: str, env: dict[str, str]) -> str | None:
+    """Copy the session to the account in `env`, as print mode can and an interactive resume
+    cannot without a person. /color calls no model; a hook here would act for a turn never run."""
+    copy_id = str(uuid.uuid4())
+    try:
+        subprocess.run(
+            [
+                binary,
+                "--print",
+                "--settings",
+                '{"disableAllHooks": true}',
+                "--strict-mcp-config",
+                "--allow-account-switch",
+                "--fork-session",
+                "--session-id",
+                copy_id,
+                "--resume",
+                session_id,
+                "/color default",
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=COPY_TIMEOUT_S,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        accounts.log_line(f"could not copy session {session_id}: {exc!r}", echo=False)
+        # A part-written copy would be the lane's newest transcript, which its next launch resumes.
+        if partial := session_transcript_path(copy_id):
+            partial.unlink(missing_ok=True)
+        return None
+    return copy_id if transcript_size(session_transcript_path(copy_id)) > 0 else None
+
+
+def lane_brief() -> str | None:
+    """The brief of the unattended lane this router runs in, if it runs in one."""
+    try:
+        return (Path(os.environ["PHOTON_HANDOFF_DIR"]) / "brief.md").read_text().strip() or None
+    except (KeyError, OSError):
+        return None
+
+
+def account_move_args(
+    binary: str, args: list[str], session_id: str | None, selected: dict, env: dict[str, str]
+) -> tuple[list[str], str | None]:
+    """The launch args and session id for a resume on an account that does not own the session,
+    where Claude Code would stop at a question: a copy where one is allowed, else a lane from its
+    brief. Anything else resumes as it is, and the question waits for a person."""
+    transcript = session_transcript_path(session_id)
+    if option_value(args, "--resume", "-r") != session_id or transcript_size(transcript) <= 0:
+        return args, session_id
+    if owns_session(selected["profile"], transcript):
+        return args, session_id
+    prompt_index = prompt_arg_index(args)
+    said = args[prompt_index] if prompt_index is not None else ""
+    said = re.sub(".*?".join(map(re.escape, RESUME_HINT.format(runs="\n").split("\n"))), "", said)
+    kept = resume_session_args(without_launch_prompt(args), session_id)
+    if may_copy(session_owners(session_id), selected["org_uuid"]):
+        copy_id = copy_session(binary, session_id, env)
+        if copy_id is None:
+            return args, session_id
+        # A quiet move has no prompt and nothing in flight, so it stays quiet.
+        copied = COPIED_NOTICE.format(old=session_id, dir=transcript.with_suffix(""))
+        return [*kept[:-1], copy_id, *([f"{said} {copied}"] if said else [])], copy_id
+    brief = lane_brief()
+    if brief is None:
+        return args, session_id
+    fresh_id = str(uuid.uuid4())
+    handoff_dir = os.environ["PHOTON_HANDOFF_DIR"]
+    fresh = FRESH_NOTICE.format(handoff_dir=handoff_dir)
+    if remote_jobs.report_status(Path(handoff_dir) / remote_jobs.REPORT_FILE):
+        prompt = f"{fresh} {REPORTED_NOTICE} {said or WAIT_IF_IDLE}"
+    else:
+        prompt = f"{fresh} {said.replace(WAIT_IF_IDLE, '')}\n\n{brief}"
+    return [*kept[:-2], "--session-id", fresh_id, prompt], fresh_id
+
+
 def local_clock(epoch: float) -> str:
     moment = datetime.fromtimestamp(epoch).astimezone()
     clock = f"{moment.strftime('%-I:%M')}{moment.strftime('%p').lower()} {moment.strftime('%Z')}"
@@ -1244,6 +1422,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
         set_synchronized_output(False)
     accounts_loaded_mtime = accounts_mtime()
     tty_mode = terminal_mode()
+    stays_put, stays_put_until = None, 0.0
     try:
         while True:
             if waiting_mode_generation is not None:
@@ -1252,6 +1431,14 @@ def run_supervised(binary: str, args: list[str]) -> int:
             state_path.unlink(missing_ok=True)
             seed_router_state(state_path, handoff_times, session_id, cwd)
             env = routed_environment(selected, state_path, launch_args)
+            launch_args, moved_id = account_move_args(
+                binary, launch_args, session_id, selected, env
+            )
+            if moved_id != session_id:
+                session_id = moved_id
+                # A move before its first turn is written relaunches it from these.
+                args = launch_args
+                seed_router_state(state_path, handoff_times, session_id, cwd)
             accounts.upsert_session_lease(
                 router_pid,
                 session_id,
@@ -1633,6 +1820,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
                         and accounts.rehome_wanted(selected["label"])
                         and not background_shells(child.pid)
                         and not in_flight_workflows(session_id)
+                        and not (session_id == stays_put and time.monotonic() < stays_put_until)
                     ):
                         # A session idle past its cache rebuilds its context on resume wherever it
                         # runs, so it moves to where the work should go, quietly: a notice would be
@@ -1644,6 +1832,11 @@ def run_supervised(binary: str, args: list[str]) -> int:
                             depart_from=selected["label"],
                         )
                         if next_profile is None:
+                            continue
+                        if not may_copy(session_owners(session_id), next_profile["org_uuid"]):
+                            # It would start over or stop at a question, for a move nobody needs.
+                            stays_put = session_id
+                            stays_put_until = time.monotonic() + QUIET_MOVE_RETRY_S
                             continue
                         quiet_move = True
                         next_model = model_override or current_model
