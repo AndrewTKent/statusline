@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import codex_accounts
 
@@ -54,6 +54,8 @@ UNREAD_MAX_S = 300.0
 # The quota poll is itself an app-server, over within this.
 APP_SERVER_GRACE_S = 40.0
 TERM_WAIT_S = 5.0
+# Readings of one week name its reset a second or so apart.
+SAME_RESET_S = 120.0
 SESSION_DAYS = 3
 SESSION_TAIL_BYTES = 262144
 RUNNING_SHOWN = 20
@@ -153,11 +155,20 @@ def stream_readings(account_id: str, now: float) -> list[Reading]:
 
 
 def newest_reading(label: str, now: float) -> Reading | None:
-    """The account's latest week, from the board or a running session's stream, whichever is fresher."""
+    """The account's week from the board and from running sessions' streams, as fresh as the newest of them.
+
+    A stream counts only for the board's own week: a session moved between accounts keeps its first one's name. Streams
+    report out of order, and a week's use never falls, so the highest figure is the true one."""
     account = codex_accounts.load_registry()[label]
     board = board_reading(codex_accounts.load_usage().get(label, {}))
-    readings = stream_readings(account.get("account_id", ""), now) + ([board] if board else [])
-    return max(readings, key=lambda reading: reading.at, default=None)
+    if board is None or board.resets_at is None:
+        return board
+    readings = [board] + [
+        stream
+        for stream in stream_readings(account.get("account_id", ""), now)
+        if abs((stream.resets_at or 0) - board.resets_at) <= SAME_RESET_S
+    ]
+    return Reading(max(reading.used for reading in readings), max(reading.at for reading in readings), board.resets_at)
 
 
 def read_again(labels: list[str]) -> None:
@@ -239,10 +250,11 @@ def commands_under(pids: set[int]) -> list[str]:
         if not path.name.isdigit():
             continue
         try:
-            parents[int(path.name)] = int((path / "stat").read_text().rsplit(") ", 1)[1].split()[1])
-            commands[int(path.name)] = " ".join((path / "cmdline").read_bytes().decode(errors="replace").split("\0")).strip()
+            parent = int((path / "stat").read_text().rsplit(") ", 1)[1].split()[1])
+            command = (path / "cmdline").read_bytes().decode(errors="replace").replace("\0", " ").strip()
         except (OSError, ValueError, IndexError):
             continue
+        parents[int(path.name)], commands[int(path.name)] = parent, command
     below = []
     for pid in sorted(parents):
         ancestor = parents[pid]
@@ -272,6 +284,15 @@ def note_lane(handoff: Path, runs: list[Run], why: str) -> None:
     (handoff / "codex-ended").write_text(why + "\n")
 
 
+def attempt(what: str, step: Callable[..., Any], *args: Any) -> Any:
+    """Run one of the watcher's steps. One that fails is logged and never keeps the rest from ending a run."""
+    try:
+        return step(*args)
+    except Exception as exc:
+        print(f"could not {what}: {type(exc).__name__}: {exc}", flush=True)
+        return None
+
+
 def signal_runs(runs: list[Run], number: int) -> list[Run]:
     """Signal each run still there, by its start as well as its pid, and return those."""
     alive = {(run.pid, run.ticks) for run in running()}
@@ -290,10 +311,7 @@ def end_runs(runs: list[Run], why: str) -> None:
         lanes.setdefault(run.env.get("PHOTON_HANDOFF_DIR", ""), []).append(run)
     for handoff, members in lanes.items():
         if handoff:
-            try:
-                note_lane(Path(handoff), members, why)
-            except OSError as exc:
-                print(f"could not write {handoff}'s note: {exc}", flush=True)
+            attempt("note the lane", note_lane, Path(handoff), members, why)
     signal_runs(runs, signal.SIGTERM)
     deadline = time.monotonic() + TERM_WAIT_S
     while time.monotonic() < deadline and signal_runs(runs, 0):
@@ -323,8 +341,16 @@ def remove() -> None:
         codex_accounts.NPM_BIN.symlink_to(os.path.relpath(codex_accounts.PACKAGE_LAUNCHER, codex_accounts.NPM_BIN.parent))
 
 
+def week_now(label: str) -> Reading | None:
+    reading = attempt("read the week", newest_reading, label, time.time())
+    if reading is None or time.time() - reading.at > WATCH_MAX_AGE_S:
+        attempt("poll", read_again, [label])
+        reading = attempt("read the week", newest_reading, label, time.time())
+    return reading
+
+
 def tick() -> None:
-    if install():
+    if attempt("put the guard back", install):
         print(f"put the guard back at {codex_accounts.NPM_BIN}", flush=True)
     runs = running()
     if not runs:
@@ -332,14 +358,10 @@ def tick() -> None:
     accounts = codex_accounts.load_registry()
     by_label: dict[str | None, list[Run]] = {}
     for run in runs:
-        by_label.setdefault(account_label(run.env.get("CODEX_HOME"), accounts), []).append(run)
+        label = attempt("name a run's account", account_label, run.env.get("CODEX_HOME"), accounts)
+        by_label.setdefault(label, []).append(run)
     for label, members in by_label.items():
-        reading = None
-        if label is not None:
-            reading = newest_reading(label, time.time())
-            if reading is None or time.time() - reading.at > WATCH_MAX_AGE_S:
-                read_again([label])
-                reading = newest_reading(label, time.time())
+        reading = None if label is None else week_now(label)
         due: dict[str, list[Run]] = {}
         for run in members:
             why = end_reason(label, reading, run.started, time.time())
@@ -351,10 +373,7 @@ def tick() -> None:
 
 def watch() -> None:
     while True:
-        try:
-            tick()
-        except (codex_accounts.AccountsError, OSError, ValueError, KeyError) as exc:
-            print(f"check failed: {type(exc).__name__}: {exc}", flush=True)
+        attempt("check the runs", tick)
         time.sleep(WATCH_INTERVAL_S)
 
 
@@ -370,7 +389,10 @@ def status() -> int:
 
 def guard(args: list[str]) -> None:
     if calls_model(args):
-        why = start_refusal(os.environ.get("CODEX_HOME"))
+        if os.environ.get(codex_accounts.POLLING):
+            why = "a usage poll reached the guard instead of the Codex behind it"
+        else:
+            why = start_refusal(os.environ.get("CODEX_HOME"))
         if why:
             print(f"codex: not started: {why}. Do this work on Claude instead.", file=sys.stderr)
             raise SystemExit(REFUSED)

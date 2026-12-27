@@ -139,8 +139,8 @@ every start that does not go through the router:
 - **Running sessions.** The `claude-codex-guard` user service looks every 2 seconds
   and ends every Codex that can call the model once the week is spent, nested ones
   and copies run from an npx cache included. It reads the usage board, polls when
-  that is over 30 seconds old, and uses a running session's own stream when that is
-  fresher.
+  that is over 30 seconds old, and counts the streams of running sessions too: the
+  highest figure of the same week wins.
 - **A gap in readings.** A running session goes on through a gap for one minute per
   point left before 99%, and never past five minutes.
 - **Lanes.** Before it ends a run whose environment names a `PHOTON_HANDOFF_DIR`, it

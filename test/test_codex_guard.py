@@ -79,10 +79,10 @@ class Box:
         window = {"usedPercent": used, "windowDurationMins": WEEK, "resetsAt": time.time() + resets_in}
         self.server.write_text(json.dumps({"rateLimits": {"primary": window}}))
 
-    def stream(self, used: float, account: str = "acct") -> None:
+    def stream(self, used: float, account: str = "acct", resets_in: float = 86400) -> None:
         day = self.shared / "sessions/2026/12/26"
         day.mkdir(parents=True, exist_ok=True)
-        window = {"used_percent": used, "window_minutes": WEEK, "resets_at": time.time() + 86400}
+        window = {"used_percent": used, "window_minutes": WEEK, "resets_at": time.time() + resets_in}
         limits = {"limit_id": "codex", "primary": window, "secondary": None}
         lines = [
             {"type": "session_meta", "payload": {"creator_account_id": account}},
@@ -164,6 +164,24 @@ def test_a_running_sessions_stream_counts_when_it_is_fresher(box):
     box.stream(5, account="another")
     box.stream(100)
     assert "reads 100% used" in box.codex("exec", "fix it").stderr
+
+
+def test_a_stream_behind_the_board_does_not_reopen_the_week(box):
+    box.board(99)
+    box.stream(98)
+    assert "reads 99% used" in box.codex("exec", "fix it").stderr
+
+
+def test_a_stream_of_another_accounts_week_is_not_this_ones(box):
+    box.board(50)
+    box.stream(100, resets_in=3 * 86400)
+    assert box.codex("exec", "fix it").returncode == 0
+
+
+def test_a_poll_that_reaches_the_guard_does_not_poll_again(box):
+    box.board(40, age=90)
+    result = box.codex("app-server", CODEX_ACCOUNTS_POLLING="1")
+    assert result.returncode == guard.REFUSED and "a usage poll reached the guard" in result.stderr
 
 
 @pytest.fixture
@@ -255,6 +273,20 @@ def test_an_app_server_that_outlives_a_poll_is_ended(box, watched, monkeypatch):
 def test_the_watcher_reads_an_old_week_again(box, watched):
     box.board(50, age=40)
     box.serve(100)
+    lane_pass = watched("exec", "brief")
+    runs_reach(1)
+    guard.tick()
+    assert lane_pass.wait(timeout=5) != 0
+
+
+@pytest.mark.parametrize("step", ["install", "read_again", "note_lane", "account_label"])
+def test_a_step_that_fails_keeps_no_run_alive(box, watched, monkeypatch, step):
+    def fail(*_):
+        raise RuntimeError("no space left on device")
+
+    monkeypatch.setattr(guard, step, fail)
+    monkeypatch.setattr(guard, "UNREAD_MAX_S", 0.0)
+    box.board(100, age=40)
     lane_pass = watched("exec", "brief")
     runs_reach(1)
     guard.tick()

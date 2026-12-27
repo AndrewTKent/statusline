@@ -214,8 +214,9 @@ class CodexAccountsTest(unittest.TestCase):
         accounts = {"team": {"home": "/tmp/team"}}
         unread = {"fetched_at": now, "rate_limits": {"primary": {"used_percent": 5, "window_duration_mins": 300}}}
         failed = {"fetched_at": now, "error": "Codex app-server did not return rate limits"}
+        stale = {"fetched_at": now - codex_accounts.USAGE_MAX_AGE_S - 1, "rate_limits": {"primary": week(5)}}
         for mode in ({"mode": "auto"}, {"mode": "set", "label": "team"}):
-            for row in (unread, failed):
+            for row in (unread, failed, stale):
                 with self.subTest(mode=mode, row=row):
                     self.assertIsNone(codex_accounts.pick_account(accounts, {"team": row}, mode, now=now))
 

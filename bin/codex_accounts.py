@@ -29,6 +29,8 @@ LOCK_PATH = ROOT / "accounts.lock"
 # The npm install's command and the launcher behind it. codex_guard.py stands at the first and runs the second.
 NPM_BIN = Path(os.environ.get("CODEX_GUARD_BIN", "/opt/npm-global/bin/codex"))
 PACKAGE_LAUNCHER = NPM_BIN.parent.parent / "lib/node_modules/@openai/codex/bin/codex.js"
+# Set on a poll's own Codex, so a guard that one reaches refuses it instead of polling again.
+POLLING = "CODEX_ACCOUNTS_POLLING"
 PROFILE_ROOT = ROOT / "profiles"
 THREAD_DIR = ROOT / "thread-accounts"
 USAGE_MAX_AGE_S = 300
@@ -299,6 +301,7 @@ def read_rate_limits(home: Path, binary: str, timeout: float = 20.0) -> dict[str
     deadline = time.monotonic() + timeout
     env = os.environ.copy()
     env["CODEX_HOME"] = str(home)
+    env[POLLING] = "1"
     process = subprocess.Popen(
         [binary, "app-server", "--listen", "stdio://"],
         stdin=subprocess.PIPE,
