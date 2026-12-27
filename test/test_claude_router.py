@@ -1,7 +1,10 @@
+import contextlib
 import importlib.util
 import json
 import os
 import select
+import shutil
+import signal
 import subprocess
 import sys
 import termios
@@ -34,6 +37,7 @@ def ignore_host_conf(monkeypatch):
     monkeypatch.setenv("ACCOUNTS_HANDOFF_NOTICE", "0")
     monkeypatch.setenv("ACCOUNTS_HOLD_FOR_RESET", "0")
     monkeypatch.delenv("PHOTON_HANDOFF_DIR", raising=False)
+    monkeypatch.setattr(claude_router, "claude_binary", lambda: "/real/claude")
 
 
 @pytest.mark.parametrize(
@@ -104,11 +108,11 @@ def test_router_uses_native_binary_when_path_points_to_the_launcher(
     (launcher_dir / "claude").write_text("")
     native.chmod(0o755)
     (launcher_dir / "claude").chmod(0o755)
-    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(claude_router.accounts, "HOME", home)
     monkeypatch.setenv("PATH", str(launcher_dir))
     monkeypatch.delenv("CLAUDE_REAL_BIN", raising=False)
 
-    assert claude_router.claude_binary() == str(native)
+    assert claude_router.accounts.native_claude_binary() == str(native)
 
 
 def test_supervised_launcher_executes_the_router(tmp_path):
@@ -800,7 +804,6 @@ def test_api_session_limit_hands_off_the_same_conversation(
     before = int(time.time())
 
     assert claude_router.run_supervised(
-        "/real/claude",
         ["--model", "opus"],
     ) == 0
 
@@ -951,7 +954,7 @@ def test_session_limit_route_is_recomputed_until_a_later_set_target_exists(
         lambda _enabled: False,
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert route_modes == ["auto", "set"]
     assert limited == [("first@example.com", "org-first")]
@@ -1101,7 +1104,6 @@ def test_continue_catches_a_limit_written_before_the_session_id_is_known(
     )
 
     assert claude_router.run_supervised(
-        "/real/claude",
         ["--continue", "--model", "fable"],
     ) == 0
 
@@ -1369,7 +1371,7 @@ def test_running_supervisor_ignores_advisory_quota_changes(monkeypatch):
         },
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
     assert len(launches) == 1
 
 
@@ -1457,7 +1459,7 @@ def test_hard_session_limit_keeps_ui_open_unless_strict(
     )
 
     assert claude_router.run_supervised(
-        "/real/claude", ["--dangerously-skip-permissions"]
+        ["--dangerously-skip-permissions"]
     ) == (1 if strict else 0)
     assert len(stopped) == int(strict)
     assert ("hard session limit" in capsys.readouterr().err) == strict
@@ -1548,7 +1550,7 @@ def test_opt_in_hard_session_limit_resumes_on_a_safe_account(monkeypatch):
         lambda child, *_: stopped.append(child) or [],
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
     assert len(stopped) == 1
     assert len(launches) == 2
     assert launches[1][-2:] == ["--session-id", session_id]
@@ -1648,7 +1650,7 @@ def test_running_supervisor_retries_an_unavailable_human_route(
     monkeypatch.setattr(claude_router.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
     assert route_attempts == 2
     assert [
         launch[1]["env"]["ACCOUNTS_ROUTED_LABEL"]
@@ -1705,7 +1707,7 @@ def test_fable_mode_launches_directly_on_fable(monkeypatch, tmp_path):
 
     # Bare launch: an explicit non-fable --model is honored instead (see
     # test_fable_mode_honors_an_explicit_opus_launch).
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
     assert selections[0]["require_fable"] is True
     assert launches[0][0][-2:] == ["--model", "fable"]
     assert claude_router.option_value(launches[0][0], "--effort") == "high"
@@ -1728,7 +1730,7 @@ def test_passthrough_preserves_an_explicit_profile(monkeypatch):
         lambda command, **kwargs: calls.append(("call", command, kwargs)) or 0,
     )
 
-    assert claude_router.run_passthrough("/real/claude", ["auth", "status"]) == 0
+    assert claude_router.run_passthrough(["auth", "status"]) == 0
     assert calls == [("call", ["/real/claude", "auth", "status"], {})]
 
 
@@ -1742,7 +1744,6 @@ def test_print_inference_defaults_to_high(monkeypatch):
     )
 
     assert claude_router.run_passthrough(
-        "/real/claude",
         ["--print", "hello"],
     ) == 0
 
@@ -1760,7 +1761,6 @@ def test_print_explicit_effort_clears_an_inherited_override(monkeypatch):
     )
 
     assert claude_router.run_passthrough(
-        "/real/claude",
         ["--print", "hello", "--effort", "high"],
     ) == 0
 
@@ -1790,7 +1790,6 @@ def test_fable_print_requires_fable_headroom(monkeypatch):
 
     assert (
         claude_router.run_passthrough(
-            "/real/claude",
             ["--model", "fable", "--print", "hello"],
         )
         == 0
@@ -1830,7 +1829,6 @@ def test_fable_print_falls_back_to_opus(monkeypatch):
 
     assert (
         claude_router.run_passthrough(
-            "/real/claude",
             ["--model", "fable", "--print", "hello"],
         )
         == 0
@@ -1877,7 +1875,7 @@ def test_passthrough_fails_closed_without_an_authenticated_profile(
         lambda *_args, **_kwargs: pytest.fail("used ambient credentials"),
     )
 
-    assert claude_router.run_passthrough("/real/claude", ["--print", "hello"]) == 1
+    assert claude_router.run_passthrough(["--print", "hello"]) == 1
     err = capsys.readouterr().err
     assert "no account has enough quota, and no account is authenticated" in err
 
@@ -1910,7 +1908,7 @@ def test_passthrough_opens_on_an_authenticated_account_when_quota_is_gone(
         lambda command, **kwargs: calls.append((command, kwargs)) or 0,
     )
 
-    assert claude_router.run_passthrough("/real/claude", ["--print", "hello"]) == 0
+    assert claude_router.run_passthrough(["--print", "hello"]) == 0
     assert len(calls) == 1
     assert calls[0][1]["env"]["CLAUDE_CONFIG_DIR"] == "/profiles/general"
     err = capsys.readouterr().err
@@ -1937,7 +1935,7 @@ def test_strict_quota_refuses_instead_of_opening_degraded(monkeypatch, capsys):
         lambda *_args, **_kwargs: pytest.fail("used ambient credentials"),
     )
 
-    assert claude_router.run_passthrough("/real/claude", ["--print", "hello"]) == 1
+    assert claude_router.run_passthrough(["--print", "hello"]) == 1
     err = capsys.readouterr().err
     assert "accounts: no account has enough quota\n" in err
     assert "opening on" not in err
@@ -1993,7 +1991,7 @@ def test_supervised_opens_on_an_authenticated_account_when_quota_is_gone(
         lambda command, **kwargs: launches.append((command, kwargs)) or Child(),
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
     assert len(launches) == 1
     assert launches[0][1]["env"]["CLAUDE_CONFIG_DIR"] == "/profiles/general"
     assert launches[0][1]["env"]["ACCOUNTS_ROUTED_LABEL"] == "general"
@@ -2025,7 +2023,7 @@ def test_supervised_refuses_without_an_authenticated_profile(monkeypatch, capsys
         lambda *_args, **_kwargs: pytest.fail("used ambient credentials"),
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 1
+    assert claude_router.run_supervised([]) == 1
     err = capsys.readouterr().err
     assert "no account has enough quota for this model, and no account is authenticated" in err
 
@@ -2704,7 +2702,7 @@ def test_fable_mode_honors_an_explicit_opus_launch(monkeypatch):
     monkeypatch.setattr(claude_router, "read_router_state", lambda _path: {})
     _pin_test_harness(monkeypatch, session_id, selections)
 
-    assert claude_router.run_supervised("/real/claude", ["--model", "opus"]) == 0
+    assert claude_router.run_supervised(["--model", "opus"]) == 0
 
     assert len(launches) == 1
     assert claude_router.option_value(launches[0], "--model") == "opus"
@@ -2747,7 +2745,7 @@ def test_fable_mode_keeps_a_live_sonnet_switch(monkeypatch, tmp_path):
     )
     _pin_test_harness(monkeypatch, session_id, selections)
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert claude_router.option_value(launches[0], "--model") == "fable"
     assert len(launches) == 1
@@ -2793,7 +2791,7 @@ def test_reissued_fable_mode_promotes_a_pinned_session(monkeypatch):
     monkeypatch.setattr(claude_router, "stop_for_handoff", lambda *_: [])
     _pin_test_harness(monkeypatch, session_id, selections)
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert len(launches) == 2
     assert claude_router.option_value(launches[1], "--model") == "fable"
@@ -2845,7 +2843,7 @@ def test_a_relaunch_tells_the_session_which_background_shells_kept_running(
     _pin_test_harness(monkeypatch, session_id, [])
     monkeypatch.setattr(claude_router, "session_transcript_path", lambda _s: transcript)
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert launches[1][-1].endswith(
         " Its background shells were left running: task b7 (pid 42, output /t/tasks/b7.output)."
@@ -2925,7 +2923,7 @@ def test_router_imposed_opus_fallback_still_recovers_to_fable(monkeypatch):
         },
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert len(launches) == 2
     assert claude_router.option_value(launches[0], "--model") == "opus"
@@ -3004,7 +3002,7 @@ def test_live_switch_back_to_fable_clears_the_pin(monkeypatch):
     )
     monkeypatch.setattr(claude_router, "read_router_state", read_state)
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     # handoff fired only after the switch back to fable, and carried fable
     assert len(handoffs) == 1
@@ -3056,7 +3054,7 @@ def test_live_pane_pin_handoffs_only_this_supervisor_and_resumes_session(monkeyp
         or (first if len(selections) == 1 else second),
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
     assert len(launches) == 2
     assert launches[1][-2:] == ["--session-id", session_id]
 
@@ -3097,7 +3095,7 @@ def test_global_generation_change_on_the_current_account_keeps_the_child_running
     _pin_test_harness(monkeypatch, session_id, selections)
     monkeypatch.setattr(claude_router.accounts, "select_profile", lambda **kwargs: first)
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
     assert len(launches) == 1
 
 
@@ -3136,7 +3134,7 @@ def test_reissued_fable_mode_on_the_current_fable_account_keeps_the_child_runnin
     _pin_test_harness(monkeypatch, session_id, [])
     monkeypatch.setattr(claude_router.accounts, "select_profile", lambda **kwargs: first)
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
     assert len(launches) == 1
     assert claude_router.option_value(launches[0], "--model") == "fable"
 
@@ -3163,7 +3161,7 @@ def test_accounts_pin_is_launch_only_for_a_live_supervisor(monkeypatch):
     _pin_test_harness(monkeypatch, session_id, [])
     monkeypatch.setattr(claude_router.accounts, "select_profile", lambda **kwargs: selected)
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
     assert "ACCOUNTS_PIN" not in os.environ
 
 
@@ -3239,7 +3237,7 @@ def test_fable_launch_carries_the_fallback_model_flag(monkeypatch):
     )
     monkeypatch.setattr(claude_router, "read_router_state", lambda _p: {})
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     command = launches[0][0]
     assert claude_router.option_value(command, "--model") == "fable"
@@ -3256,7 +3254,7 @@ def test_user_supplied_fallback_model_flag_is_kept(monkeypatch):
 
     assert (
         claude_router.run_supervised(
-            "/real/claude", ["--fallback-model", "sonnet"]
+            ["--fallback-model", "sonnet"]
         )
         == 0
     )
@@ -3274,7 +3272,7 @@ def test_opus_launch_carries_no_fallback_model_flag(monkeypatch):
     )
     monkeypatch.setattr(claude_router, "read_router_state", lambda _p: {})
 
-    assert claude_router.run_supervised("/real/claude", ["--model", "opus"]) == 0
+    assert claude_router.run_supervised(["--model", "opus"]) == 0
 
     assert "--fallback-model" not in launches[0][0]
 
@@ -3287,7 +3285,7 @@ def test_fallback_model_env_override_reaches_the_flag(monkeypatch):
     monkeypatch.setenv("ACCOUNTS_FABLE_FALLBACK_MODEL", "sonnet")
     monkeypatch.setattr(claude_router, "read_router_state", lambda _p: {})
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert claude_router.option_value(launches[0][0], "--fallback-model") == "sonnet"
 
@@ -3320,7 +3318,7 @@ def test_a_handoff_lands_on_the_account_the_departing_pick_chose(
         lambda _p: {"session_id": session_id, "model": rendered},
     )
 
-    assert claude_router.run_supervised("/real/claude", args) == 0
+    assert claude_router.run_supervised(args) == 0
 
     assert [launch[1]["env"]["ACCOUNTS_ROUTED_LABEL"] for launch in launches] == [
         "first",
@@ -3373,7 +3371,7 @@ def test_a_session_idle_past_its_cache_moves_quietly_to_where_work_should_go(
         claude_router, "read_router_state", lambda _p: {"session_id": session_id, "model": "Opus 5"}
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     labels = [launch[1]["env"]["ACCOUNTS_ROUTED_LABEL"] for launch in launches]
     assert labels == (["first", "second"] if moves else ["first"])
@@ -3412,7 +3410,7 @@ def test_a_quiet_move_refused_once_is_looked_for_again_later(monkeypatch, tmp_pa
         claude_router, "read_router_state", lambda _p: {"session_id": session_id, "model": "Opus 5"}
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert [launch[1]["env"]["ACCOUNTS_ROUTED_LABEL"] for launch in launches] == ["first", "second"]
     assert asked[:2] == [2000.0, 4000.0]
@@ -3438,7 +3436,7 @@ def test_board_polled_fable_exhaustion_on_the_current_account_keeps_the_child_ru
         lambda _p: {"session_id": session_id, "model": "Fable 5"},
     )
 
-    assert claude_router.run_supervised("/real/claude", ["--model", "fable"]) == 0
+    assert claude_router.run_supervised(["--model", "fable"]) == 0
 
     assert len(launches) == 1
     assert handoffs == []
@@ -3502,7 +3500,7 @@ def test_transcript_fable_limit_on_the_current_account_keeps_the_child_running(
         lambda _p: {"session_id": session_id, "model": "Fable 5"},
     )
 
-    assert claude_router.run_supervised("/real/claude", ["--model", "fable"]) == 0
+    assert claude_router.run_supervised(["--model", "fable"]) == 0
 
     assert limited == [("first@example.com", "org-first")]
     assert routes == [("fable", "fable")]
@@ -3532,7 +3530,7 @@ def test_fable_limit_with_another_fable_account_still_restarts_onto_it(monkeypat
         lambda _p: {"session_id": session_id, "model": "Fable 5"},
     )
 
-    assert claude_router.run_supervised("/real/claude", ["--model", "fable"]) == 0
+    assert claude_router.run_supervised(["--model", "fable"]) == 0
 
     assert len(handoffs) == 1
     assert [launch[1]["env"]["ACCOUNTS_ROUTED_LABEL"] for launch in launches] == [
@@ -3574,7 +3572,7 @@ def test_router_applied_fallback_read_back_is_not_a_user_pin(monkeypatch):
         },
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert len(launches) == 1
     assert handoffs == []
@@ -3627,7 +3625,7 @@ def test_same_account_fable_reset_after_an_in_process_fallback_keeps_the_child_r
         monkeypatch, session_id, recovery=FIRST
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert [
         tick for tick, kwargs in selections if tick >= 2 and kwargs.get("require_fable")
@@ -3644,7 +3642,7 @@ def test_another_fable_account_freeing_after_an_in_process_fallback_restarts_ont
         monkeypatch, session_id, recovery=SECOND
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert len(handoffs) == 1
     assert [launch[1]["env"]["ACCOUNTS_ROUTED_LABEL"] for launch in launches] == [
@@ -3673,7 +3671,7 @@ def test_reissued_fable_mode_on_the_fallen_back_account_keeps_the_child_running(
         monkeypatch, session_id, recovery=FIRST, mode_snapshot=load_mode_snapshot
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert len(launches) == 1
     assert handoffs == []
@@ -3732,7 +3730,7 @@ def test_a_fable_limit_and_the_rendered_fallback_in_one_tick_keep_the_child_runn
     )
     monkeypatch.setattr(claude_router, "read_router_state", read_state)
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert len(launches) == 1
     assert handoffs == []
@@ -3760,7 +3758,7 @@ def test_a_rendered_sonnet_in_a_fable_child_still_pins(monkeypatch):
         lambda _p: {"session_id": session_id, "model": "Sonnet 4.5"},
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert len(launches) == 1
     assert handoffs == []
@@ -3817,7 +3815,7 @@ def test_a_mode_change_crossed_in_process_is_not_restarted_when_the_ranking_drif
         lambda _p: {"session_id": session_id, "model": "Fable 5"},
     )
 
-    assert claude_router.run_supervised("/real/claude", ["--model", "fable"]) == 0
+    assert claude_router.run_supervised(["--model", "fable"]) == 0
 
     assert len(launches) == 1
     assert handoffs == []
@@ -3842,7 +3840,7 @@ def test_a_change_to_auto_leaves_a_running_session_on_its_account(monkeypatch):
         claude_router, "read_router_state", lambda _p: {"session_id": session_id, "model": "Opus 5"}
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert (_launched_on(launches), handoffs) == ([("first", None)], [])
 
@@ -3885,7 +3883,7 @@ def test_a_wall_during_a_planned_move_that_waits_stands_in_for_it(monkeypatch):
         lambda _p: {"session_id": session_id, "model": "Opus 4.5"},
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert [label for label, _model in _launched_on(launches)] == ["first", "second"]
 
@@ -3931,7 +3929,7 @@ def test_a_wall_after_a_waiting_move_was_called_off_does_not_bring_it_back(monke
         lambda _p: {"session_id": session_id, "model": "Opus 4.5"},
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert [label for label, _model in _launched_on(launches)] == ["first", "second"]
 
@@ -3964,7 +3962,7 @@ def test_a_move_asked_for_again_after_it_was_called_off_gets_its_own_wait(monkey
         lambda _p: {"session_id": session_id, "model": "Opus 4.5"},
     )
 
-    claude_router.run_supervised("/real/claude", [])
+    claude_router.run_supervised([])
 
     assert (len(waits) > 2, len(set(waits))) == (True, 2)
 
@@ -3998,7 +3996,7 @@ def test_a_mode_generation_that_comes_back_to_an_earlier_value_is_planned_afresh
         lambda _p: {"session_id": session_id, "model": "Sonnet 4.5"},
     )
 
-    assert claude_router.run_supervised("/real/claude", ["--model", "sonnet"]) == 0
+    assert claude_router.run_supervised(["--model", "sonnet"]) == 0
 
     assert _launched_on(launches) == [
         ("first", "sonnet"),
@@ -4032,7 +4030,7 @@ def test_a_model_switch_made_while_a_fable_move_is_pending_wins_over_the_move(mo
         },
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 0
+    assert claude_router.run_supervised([]) == 0
 
     assert len(launches) == 1
     assert handoffs == []
@@ -4054,7 +4052,7 @@ def test_a_child_that_moved_onto_fable_crosses_the_fable_wall_in_process(monkeyp
         lambda _p: {"session_id": session_id, "model": "Fable 5"},
     )
 
-    assert claude_router.run_supervised("/real/claude", ["--model", "opus"]) == 0
+    assert claude_router.run_supervised(["--model", "opus"]) == 0
 
     assert len(launches) == 1
     assert handoffs == []
@@ -4112,7 +4110,7 @@ def test_a_general_child_that_never_reached_fable_routes_its_wall_as_general(
         lambda _p: {"session_id": session_id, "model": "Opus 4.5"},
     )
 
-    assert claude_router.run_supervised("/real/claude", ["--model", "opus"]) == 0
+    assert claude_router.run_supervised(["--model", "opus"]) == 0
 
     assert routes and set(routes) == {("general", "session")}
     assert handoffs == []
@@ -4891,7 +4889,7 @@ def test_a_strict_wall_stops_a_session_whose_directory_was_removed_and_says_why(
         claude_router.accounts, "profile_session_limit_reached", lambda label: label == "first"
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 1
+    assert claude_router.run_supervised([]) == 1
 
     err = capsys.readouterr().err
     assert len(stopped) == 1
@@ -4914,7 +4912,7 @@ def test_a_directory_removed_while_the_child_is_stopped_ends_the_move(
         claude_router, "take_handoff_brief", lambda _s: pytest.fail("the brief was used up")
     )
 
-    assert claude_router.run_supervised("/real/claude", []) == 1
+    assert claude_router.run_supervised([]) == 1
 
     assert len(stopped) == 1
     assert "working directory was removed" in capsys.readouterr().err
@@ -4936,7 +4934,7 @@ def test_a_fable_wall_crossed_in_place_and_read_at_exit_ends_cleanly(tmp_path, m
     )
     monkeypatch.setattr(claude_router, "mark_detected_limit", lambda *_a: None)
 
-    assert claude_router.run_supervised("/real/claude", ["--model", "fable"]) == 0
+    assert claude_router.run_supervised(["--model", "fable"]) == 0
 
 
 def _auto_then_fable(polls):
@@ -5031,7 +5029,7 @@ def test_a_planned_pick_for_a_removed_directory_leaves_the_lease_alone(
     monkeypatch.setattr(claude_router.accounts, "profile_fable_exhausted", lambda _l: exhausted)
     monkeypatch.setattr(claude_router.accounts, "profile_near_wall", lambda _l: near_wall)
 
-    claude_router.run_supervised("/real/claude", args)
+    claude_router.run_supervised(args)
 
     assert set(picks) <= {None}
 
@@ -5059,7 +5057,7 @@ def test_a_launch_in_a_removed_directory_exits_without_starting_claude(
         lambda *_a: pytest.fail("a launch from a removed directory was routed"),
     )
 
-    assert claude_router.run_supervised("claude", []) == 1
+    assert claude_router.run_supervised([]) == 1
     assert "working directory was removed" in capsys.readouterr().err
 
 
@@ -5155,7 +5153,7 @@ class TestHoldForReset:
         seeded = []
         monkeypatch.setattr(claude_router, "seed_router_state", lambda _path, times, *_a: seeded.append(list(times)))
 
-        assert claude_router.run_supervised("/real/claude", ["brief"]) == 0
+        assert claude_router.run_supervised(["brief"]) == 0
         return launches[1][1:], seeded
 
     def test_a_hard_limit_with_no_route_holds_and_resumes_with_the_hold_notice(
@@ -5341,10 +5339,12 @@ class TestHoldForReset:
         )
         monkeypatch.setattr(claude_router, "read_router_state", lambda _path: {})
 
-        assert claude_router.run_supervised("/real/claude", ["brief"]) == 0
+        assert claude_router.run_supervised(["brief"]) == 0
         assert "brief" in launches[0]
 
-    def test_a_print_launch_with_no_route_holds_before_opening(self, monkeypatch):
+    def test_a_print_launch_with_no_route_holds_then_opens_the_claude_installed_by_then(
+        self, monkeypatch
+    ):
         monkeypatch.setenv("ACCOUNTS_HOLD_FOR_RESET", "1")
         monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
         clock = FakeClock()
@@ -5358,11 +5358,15 @@ class TestHoldForReset:
         monkeypatch.setattr(
             claude_router.subprocess,
             "call",
-            lambda command, **kwargs: calls.append(kwargs) or 0,
+            lambda command, **kwargs: calls.append((command[0], kwargs)) or 0,
+        )
+        monkeypatch.setattr(
+            claude_router, "claude_binary", lambda: "/versions/2" if clock.slept else "/versions/1"
         )
 
-        assert claude_router.run_passthrough("/real/claude", ["--print", "hello"]) == 0
-        assert calls[0]["env"]["CLAUDE_CONFIG_DIR"] == HELD["profile"]
+        assert claude_router.run_passthrough(["--print", "hello"]) == 0
+        assert calls[0][0] == "/versions/2"
+        assert calls[0][1]["env"]["CLAUDE_CONFIG_DIR"] == HELD["profile"]
 
 
     def test_a_hold_started_in_a_removed_directory_never_waits(self, tmp_path, monkeypatch):
@@ -5470,7 +5474,7 @@ class TestAnAccountMove:
 
             monkeypatch.setattr(claude_router.subprocess, "run", fork)
             said = "Moved." + claude_router.resume_hint([RUN]) + " " + claude_router.WAIT_IF_IDLE
-            assert claude_router.run_supervised("/real/claude", [flag, OLD, said]) == 0
+            assert claude_router.run_supervised([flag, OLD, said]) == 0
             return launches[0][0], forks, said
 
         return run
@@ -5587,8 +5591,157 @@ class TestAnAccountMove:
         monkeypatch.setattr(claude_router.accounts, "profile_near_wall", lambda _l: True)
         monkeypatch.setattr(claude_router, "read_router_state", lambda _p: {"model": "Opus 5"})
 
-        assert claude_router.run_supervised("/real/claude", ["--resume", OLD, "Power-off."]) == 0
+        assert claude_router.run_supervised(["--resume", OLD, "Power-off."]) == 0
 
         first, second = (launch[0] for launch in launches)
         assert any(arg.endswith("Fix the widget.") for arg in second)
         assert claude_router.option_value(second, "--session-id") == claude_router.option_value(first, "--session-id")
+
+
+# Notes the file it runs from and its process, publishes its session as the status line does, and works until stopped.
+_WORKING_FAKE_CLAUDE = """#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+sid = next(args[args.index(f) + 1] for f in ("--session-id", "--resume") if f in args)
+Path(os.environ["ACCOUNTS_ROUTER_STATE"]).write_text(
+    json.dumps({"session_id": sid, "model": "Opus", "effort": "high"})
+)
+launch = {"binary": os.path.realpath(sys.argv[0]), "pid": os.getpid(), "router": os.getppid()}
+with open(os.environ["ROUTER_TEST_LOG"], "a") as log:
+    log.write(json.dumps(launch) + "\\n")
+time.sleep(30)
+"""
+
+
+class TestTheBinaryARouterStarts:
+    @staticmethod
+    def add_version(home, version):
+        binary = home / ".local/share/claude/versions" / version
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text(_WORKING_FAKE_CLAUDE)
+        binary.chmod(0o755)
+        return binary
+
+    @staticmethod
+    def replace(path, put):
+        new = path.with_name(".new")
+        put(new)
+        new.replace(path)
+
+    def install_the_wrapper(self, home, started_on):
+        def put(new):
+            shutil.copy(REPO / "shell/claude-supervised", new)
+
+        self.replace(home / ".local/bin/claude", put)
+        return started_on
+
+    def update_claude_and_remove_the_old_version(self, home, started_on):
+        updated = self.add_version(home, "2.0.0")
+        self.replace(home / ".local/bin/claude", lambda new: new.symlink_to(updated))
+        started_on.unlink()
+        return updated
+
+    @staticmethod
+    def launches(log, count):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            lines = log.read_text().splitlines() if log.exists() else []
+            if len(lines) >= count and lines[-1].endswith("}"):
+                return [json.loads(line) for line in lines]
+            time.sleep(0.05)
+        pytest.fail(f"no launch {count}")
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    @pytest.mark.parametrize(
+        "change", ["install_the_wrapper", "update_claude_and_remove_the_old_version"]
+    )
+    def test_a_move_after_the_launcher_changed_leaves_one_router_and_one_claude_and_a_stop_none(
+        self, change, tmp_path
+    ):
+        home = _two_account_home(tmp_path)
+        started_on = self.add_version(home, "1.0.0")
+        local_bin = home / ".local/bin"
+        local_bin.mkdir(parents=True)
+        (local_bin / "claude").symlink_to(started_on)
+        routers = tmp_path / "routers"
+        router = local_bin / "claude-router"
+        router.write_text(
+            f'#!/bin/sh\necho $$ >> "{routers}"\n'
+            f'exec "{sys.executable}" "{REPO}/bin/claude-router.py" "$@"\n'
+        )
+        router.chmod(0o755)
+        log = tmp_path / "launches.jsonl"
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("ACCOUNTS_PIN", "ACCOUNTS_ROUTER_STATE", "CLAUDE_REAL_BIN", "CLAUDE_CONFIG_DIR")
+        }
+        env.update(
+            HOME=str(home),
+            ACCOUNTS_HARD_SESSION_LIMIT="1",
+            ACCOUNTS_STRICT_QUOTA="1",
+            ACCOUNTS_ROUTER_INTERVAL="0.05",
+            ROUTER_TEST_LOG=str(log),
+        )
+        process = subprocess.Popen(
+            [str(router)],
+            cwd=tmp_path,
+            env=env,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            self.launches(log, 1)
+            expected = getattr(self, change)(home, started_on)
+            mode = home / ".accounts/mode.json"
+            moved = '{"version":2,"mode":"set","label":"second","global_generation":2}'
+            self.replace(mode, lambda new: new.write_text(moved))
+            first, second = self.launches(log, 2)
+
+            assert (first["binary"], second["binary"]) == (str(started_on), str(expected))
+            assert [int(pid) for pid in routers.read_text().split()] == [process.pid]
+            assert second["router"] == process.pid
+            assert not self.alive(first["pid"])
+
+            resets = home / ".claude/account-resets.json"
+            board = json.loads(resets.read_text())
+            for row in board.values():
+                row.update(five_hour_pct=100, last_seen=time.time())
+            self.replace(resets, lambda new: new.write_text(json.dumps(board)))
+
+            assert process.wait(timeout=15) == 1
+            assert not self.alive(second["pid"])
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+    def test_a_router_another_router_starts_becomes_the_claude_itself(self, tmp_path):
+        fake_claude = tmp_path / "fake-claude"
+        fake_claude.write_text('#!/bin/sh\necho "$$ $*"\n')
+        fake_claude.chmod(0o755)
+        env = {
+            **os.environ,
+            "HOME": str(tmp_path),
+            "CLAUDE_REAL_BIN": str(fake_claude),
+            "ACCOUNTS_ROUTER_STATE": f"/tmp/claude/account-router-{os.getpid()}.json",
+        }
+
+        process = subprocess.Popen(
+            [sys.executable, str(REPO / "bin/claude-router.py"), "--resume", "s-1"],
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+        assert process.communicate(timeout=15)[0] == f"{process.pid} --resume s-1\n"

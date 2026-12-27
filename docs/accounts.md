@@ -26,6 +26,10 @@ native Claude binaries under `~/.local/share/claude/versions`, installs both
 router toolsets under `~/.local/bin`, and prepends supervised launchers from
 `~/.accounts/bin` and `~/.codex-accounts/bin` in new zsh sessions.
 
+A running router looks up the native binary again at every launch, so an install
+or a Claude update during a session is safe. A router started directly by another
+router replaces itself with that binary.
+
 ## Quota limits
 
 Hard-limit routing is on by default. A supervised session resumes on another
