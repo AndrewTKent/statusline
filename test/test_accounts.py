@@ -3148,6 +3148,19 @@ class TestRefreshDormantProfiles:
 
         assert accounts.native_claude_binary() == str(newer)
 
+    def test_the_native_link_is_returned_as_the_file_it_points_to(self, tmp_path, monkeypatch):
+        # The refresh probes this path for seconds before it runs it, and an install replaces the link.
+        native = tmp_path / ".local" / "bin" / "claude"
+        native.parent.mkdir(parents=True)
+        version = tmp_path / "2.1.247"
+        version.write_text("native")
+        version.chmod(0o755)
+        native.symlink_to(version)
+        monkeypatch.setattr(accounts, "HOME", tmp_path)
+        monkeypatch.delenv("CLAUDE_REAL_BIN", raising=False)
+
+        assert accounts.native_claude_binary() == str(version)
+
     def test_native_refresh_uses_and_reaps_a_zero_worker_transient_daemon(
         self,
         tmp_path,

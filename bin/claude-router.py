@@ -6,7 +6,6 @@ import importlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import termios
@@ -217,42 +216,21 @@ TRANSCRIPT_QUIET_CAP_S = 15.0
 CACHE_COLD_S = 3600.0
 
 
-def _usable_claude(path: Path) -> bool:
-    # ~/.local/bin/claude is now the router wrapper; treating it (or any
-    # router shim) as the real binary would exec-loop back into the router.
-    try:
-        resolved = path.resolve(strict=True)
-        if not os.access(resolved, os.X_OK):
-            return False
-        with resolved.open("rb") as handle:
-            head = handle.read(512)
-    except OSError:
-        return False
-    return not (head.startswith(b"#!") and b"claude-router" in head)
-
-
 def claude_binary() -> str:
-    explicit = os.environ.get("CLAUDE_REAL_BIN")
-    if explicit and _usable_claude(Path(explicit)):
-        return explicit
-    native = Path.home() / ".local/bin/claude"
-    if _usable_claude(native):
-        return str(native)
-    versions = Path.home() / ".local/share/claude/versions"
-    try:
-        newest = max(
-            (p for p in versions.iterdir() if _usable_claude(p)),
-            key=lambda p: p.stat().st_mtime,
-            default=None,
-        )
-    except OSError:
-        newest = None
-    if newest is not None:
-        return str(newest)
-    binary = shutil.which("claude")
-    if binary and _usable_claude(Path(binary)):
-        return binary
-    raise RuntimeError("claude binary not found")
+    """The real Claude, looked up at each launch: a router outlives installs and Claude updates,
+    which replace ~/.local/bin/claude and remove old versions."""
+    binary = accounts.native_claude_binary()
+    if binary is None:
+        raise RuntimeError("claude binary not found")
+    return binary
+
+
+def router_state_path(router_pid: int) -> Path:
+    return Path(f"/tmp/claude/account-router-{router_pid}.json")
+
+
+def started_by_a_router() -> bool:
+    return os.environ.get("ACCOUNTS_ROUTER_STATE") == str(router_state_path(os.getppid()))
 
 
 def is_interactive(args: list[str]) -> bool:
@@ -784,14 +762,14 @@ def owns_session(profile: str, transcript: Path) -> bool:
         return False
 
 
-def copy_session(binary: str, session_id: str, env: dict[str, str]) -> str | None:
+def copy_session(session_id: str, env: dict[str, str]) -> str | None:
     """Copy the session to the account in `env`, as print mode can and an interactive resume
     cannot without a person. /color calls no model; a hook here would act for a turn never run."""
     copy_id = str(uuid.uuid4())
     try:
         subprocess.run(
             [
-                binary,
+                claude_binary(),
                 "--print",
                 "--settings",
                 '{"disableAllHooks": true}',
@@ -828,7 +806,7 @@ def lane_brief() -> str | None:
 
 
 def account_move_args(
-    binary: str, args: list[str], session_id: str | None, selected: dict, env: dict[str, str]
+    args: list[str], session_id: str | None, selected: dict, env: dict[str, str]
 ) -> tuple[list[str], str | None]:
     """The launch args and session id for a resume on an account that does not own the session,
     where Claude Code would stop at a question: a copy where one is allowed, else a lane from its
@@ -843,7 +821,7 @@ def account_move_args(
     said = re.sub(".*?".join(map(re.escape, RESUME_HINT.format(runs="\n").split("\n"))), "", said)
     kept = resume_session_args(without_launch_prompt(args), session_id)
     if may_copy(session_owners(session_id), selected["org_uuid"]):
-        copy_id = copy_session(binary, session_id, env)
+        copy_id = copy_session(session_id, env)
         if copy_id is None:
             return args, session_id
         # A quiet move has no prompt and nothing in flight, so it stays quiet.
@@ -1316,7 +1294,7 @@ def stop_for_handoff(
     return shells
 
 
-def run_passthrough(binary: str, args: list[str]) -> int:
+def run_passthrough(args: list[str]) -> int:
     is_inference = any(arg in {"-p", "--print"} for arg in args)
     launch_args = (
         with_default_effort(args)
@@ -1325,15 +1303,15 @@ def run_passthrough(binary: str, args: list[str]) -> int:
     )
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         if not is_inference:
-            return subprocess.call([binary, *launch_args])
+            return subprocess.call([claude_binary(), *launch_args])
         env = os.environ.copy()
         env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
         env.pop(ULTRACODE_ENV, None)
         if option_value(launch_args, "--effort") == ULTRACODE_EFFORT:
             env[ULTRACODE_ENV] = "1"
-        return subprocess.call([binary, *launch_args], env=env)
+        return subprocess.call([claude_binary(), *launch_args], env=env)
     current_family = model_family(launch_args)
-    state_path = Path(f"/tmp/claude/account-router-{os.getpid()}.json")
+    state_path = router_state_path(os.getpid())
     route = first_route(current_family, None)
     if route is None and is_inference and accounts.hold_for_reset_enabled():
         held = hold_for_route(
@@ -1352,12 +1330,12 @@ def run_passthrough(binary: str, args: list[str]) -> int:
     if selected is None:
         return 1
     return subprocess.call(
-        [binary, *launch_args],
+        [claude_binary(), *launch_args],
         env=routed_environment(selected, state_path, launch_args),
     )
 
 
-def run_supervised(binary: str, args: list[str]) -> int:
+def run_supervised(args: list[str]) -> int:
     cwd = working_directory()
     if cwd is None:
         print(removed_directory_notice(explicit_session_id(args)), file=sys.stderr)
@@ -1365,7 +1343,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
     args = with_default_session_name(with_default_effort(args))
     launch_args, session_id = initial_session_args(args)
     router_pid = os.getpid()
-    state_path = Path(f"/tmp/claude/account-router-{router_pid}.json")
+    state_path = router_state_path(router_pid)
     interval = float(os.environ.get("ACCOUNTS_ROUTER_INTERVAL", ROUTER_INTERVAL_S))
     mode, applied_mode_generation = accounts.load_mode_snapshot()
     planned_mode_generation = applied_mode_generation
@@ -1432,7 +1410,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
             seed_router_state(state_path, handoff_times, session_id, cwd)
             env = routed_environment(selected, state_path, launch_args)
             launch_args, moved_id = account_move_args(
-                binary, launch_args, session_id, selected, env
+                launch_args, session_id, selected, env
             )
             if moved_id != session_id:
                 session_id = moved_id
@@ -1463,7 +1441,7 @@ def run_supervised(binary: str, args: list[str]) -> int:
                 in_process_fallback = fallback_model
                 # In front, so the session selector stays last for the relaunch.
                 child_args = ["--fallback-model", fallback_model, *launch_args]
-            child = subprocess.Popen([binary, *child_args], env=env)
+            child = subprocess.Popen([claude_binary(), *child_args], env=env)
             last_heartbeat = time.monotonic()
             handoff = False
             limit_route = None
@@ -2014,10 +1992,13 @@ def run_supervised(binary: str, args: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    binary = claude_binary()
+    if started_by_a_router():
+        # Whatever led a router here, the process it started becomes the Claude it will stop.
+        binary = claude_binary()
+        os.execv(binary, [binary, *args])
     if not is_interactive(args):
-        return run_passthrough(binary, args)
-    return run_supervised(binary, args)
+        return run_passthrough(args)
+    return run_supervised(args)
 
 
 if __name__ == "__main__":

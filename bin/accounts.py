@@ -1804,12 +1804,13 @@ def profile_live_blob(label: str) -> str | None:
 
 
 def _usable_native_claude(path: Path) -> bool:
+    # ~/.local/bin/claude is the router's wrapper once installed; run as Claude, it would loop back into the router.
     try:
         resolved = path.resolve(strict=True)
         if not os.access(resolved, os.X_OK):
             return False
         with resolved.open("rb") as handle:
-            head = handle.read(512)
+            head = handle.read(4096)
     except OSError:
         return False
     return not (head.startswith(b"#!") and b"claude-router" in head)
@@ -1821,7 +1822,8 @@ def native_claude_binary() -> str | None:
         return explicit
     native = HOME / ".local/bin/claude"
     if _usable_native_claude(native):
-        return str(native)
+        # The file that was checked, not the link: an install puts the router's wrapper at this path.
+        return str(native.resolve())
     versions = HOME / ".local/share/claude/versions"
     try:
         newest = max(
