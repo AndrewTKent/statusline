@@ -21,6 +21,10 @@ sys.modules[SPEC.name] = codex_accounts
 SPEC.loader.exec_module(codex_accounts)
 
 
+def week(used: float) -> dict[str, float]:
+    return {"used_percent": used, "window_duration_mins": codex_accounts.WEEK_MINUTES}
+
+
 def jwt(payload: dict[str, str]) -> str:
     encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
     return f"x.{encoded}.y"
@@ -138,14 +142,14 @@ class CodexAccountsTest(unittest.TestCase):
                 "fetched_at": now,
                 "rate_limits": {
                     "primary": {"used_percent": 35},
-                    "secondary": {"used_percent": 80},
+                    "secondary": week(80),
                 },
             },
             "personal": {
                 "fetched_at": now,
                 "rate_limits": {
                     "primary": {"used_percent": 45},
-                    "secondary": {"used_percent": 50},
+                    "secondary": week(50),
                 },
             },
         }
@@ -155,13 +159,13 @@ class CodexAccountsTest(unittest.TestCase):
             "personal",
         )
 
-    def test_an_account_past_its_limit_routes_on_its_prepaid_balance_after_plan_headroom(self) -> None:
+    def test_an_account_past_its_short_limit_routes_on_its_prepaid_balance_after_plan_headroom(self) -> None:
         now = time.time()
         accounts = {"spent": {"home": "/tmp/spent"}, "fresh": {"home": "/tmp/fresh"}}
         usage = {
-            "spent": {"fetched_at": now, "rate_limits": {"primary": {"used_percent": 100},
+            "spent": {"fetched_at": now, "rate_limits": {"primary": {"used_percent": 100}, "secondary": week(40),
                                                         "credits": {"has_credits": True, "balance": "45466.05"}}},
-            "fresh": {"fetched_at": now, "rate_limits": {"primary": {"used_percent": 90}}},
+            "fresh": {"fetched_at": now, "rate_limits": {"primary": week(90)}},
         }
         self.assertEqual(codex_accounts.pick_account(accounts, usage, {"mode": "auto"}, now=now), "fresh")
 
@@ -171,10 +175,10 @@ class CodexAccountsTest(unittest.TestCase):
         usage["spent"]["rate_limits"]["spend_control_reached"] = True
         self.assertIsNone(codex_accounts.pick_account(accounts, usage, {"mode": "auto"}, now=now))
 
-    def test_workspace_credits_with_no_prepaid_balance_never_route_past_the_limit(self) -> None:
+    def test_workspace_credits_with_no_prepaid_balance_never_route_past_the_short_limit(self) -> None:
         now = time.time()
         accounts = {"team": {"home": "/tmp/team"}}
-        usage = {"team": {"fetched_at": now, "rate_limits": {"primary": {"used_percent": 100},
+        usage = {"team": {"fetched_at": now, "rate_limits": {"primary": {"used_percent": 100}, "secondary": week(40),
                                                             "credits": {"has_credits": True, "balance": None}}}}
         self.assertIsNone(codex_accounts.pick_account(accounts, usage, {"mode": "auto"}, now=now))
 
@@ -182,8 +186,8 @@ class CodexAccountsTest(unittest.TestCase):
         now = time.time()
         accounts = {"work": {"home": "/tmp/work"}, "personal": {"home": "/tmp/personal"}}
         usage = {
-            "work": {"fetched_at": now, "rate_limits": {"primary": {"used_percent": 99}}},
-            "personal": {"fetched_at": now, "rate_limits": {"primary": {"used_percent": 1}}},
+            "work": {"fetched_at": now, "rate_limits": {"primary": week(98)}},
+            "personal": {"fetched_at": now, "rate_limits": {"primary": week(1)}},
         }
 
         self.assertEqual(
@@ -195,6 +199,26 @@ class CodexAccountsTest(unittest.TestCase):
             ),
             "work",
         )
+
+    def test_no_mode_or_credit_picks_an_account_past_its_week(self) -> None:
+        now = time.time()
+        accounts = {"team": {"home": "/tmp/team"}}
+        limits = {"primary": week(99), "credits": {"has_credits": True, "balance": "45466.05"}}
+        for mode in ({"mode": "auto"}, {"mode": "set", "label": "team"}):
+            with self.subTest(mode=mode):
+                usage = {"team": {"fetched_at": now, "rate_limits": limits}}
+                self.assertIsNone(codex_accounts.pick_account(accounts, usage, mode, now=now))
+
+    def test_an_account_whose_week_is_not_read_is_never_picked(self) -> None:
+        now = time.time()
+        accounts = {"team": {"home": "/tmp/team"}}
+        unread = {"fetched_at": now, "rate_limits": {"primary": {"used_percent": 5, "window_duration_mins": 300}}}
+        failed = {"fetched_at": now, "error": "Codex app-server did not return rate limits"}
+        stale = {"fetched_at": now - codex_accounts.USAGE_MAX_AGE_S - 1, "rate_limits": {"primary": week(5)}}
+        for mode in ({"mode": "auto"}, {"mode": "set", "label": "team"}):
+            for row in (unread, failed, stale):
+                with self.subTest(mode=mode, row=row):
+                    self.assertIsNone(codex_accounts.pick_account(accounts, {"team": row}, mode, now=now))
 
     def test_poll_account_records_app_server_rate_limits(self) -> None:
         result = {

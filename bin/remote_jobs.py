@@ -804,8 +804,14 @@ def codex_frees(now: float) -> list[float]:
         if now - as_int(account.get("fetched_at")) > codex_accounts.USAGE_MAX_AGE_S:
             continue
         windows = [limits.get(key) for key in ("primary", "secondary")]
+        week = codex_accounts.weekly_window(account)
+        spent = (codex_accounts.week_used(account) or 0) >= codex_accounts.WEEK_STOP_PCT
         free = frees_at(
-            [(w.get("used_percent"), w.get("resets_at")) for w in windows if isinstance(w, dict)],
+            [
+                (CODEX_WALL_PCT if spent and w is week else w.get("used_percent"), w.get("resets_at"))
+                for w in windows
+                if isinstance(w, dict)
+            ],
             CODEX_WALL_PCT,
             now,
         )

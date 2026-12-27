@@ -26,11 +26,44 @@ REGISTRY_PATH = ROOT / "accounts.json"
 USAGE_PATH = ROOT / "usage.json"
 MODE_PATH = ROOT / "mode.json"
 LOCK_PATH = ROOT / "accounts.lock"
+# The npm install's command and the launcher behind it. codex_guard.py stands at the first and runs the second.
+NPM_BIN = Path(os.environ.get("CODEX_GUARD_BIN", "/opt/npm-global/bin/codex"))
+PACKAGE_LAUNCHER = NPM_BIN.parent.parent / "lib/node_modules/@openai/codex/bin/codex.js"
+# Set on a poll's own Codex, so a guard that one reaches refuses it instead of polling again.
+POLLING = "CODEX_ACCOUNTS_POLLING"
 PROFILE_ROOT = ROOT / "profiles"
 THREAD_DIR = ROOT / "thread-accounts"
 USAGE_MAX_AGE_S = 300
 WEEK_MINUTES = 10080
+# Codex is never used past its week, credits included. The figure comes in whole points up to a minute late, and the
+# fastest burn on record moved it 0.6 points a minute, so stopping at 99 is what keeps an answer from landing past 100.
+WEEK_STOP_PCT = 99.0
 LOGIN_REQUIRED = "login required"
+# Codex's own options that take a value, so the word after one is not the command.
+GLOBAL_VALUE_OPTIONS = {
+    "-a",
+    "--add-dir",
+    "--ask-for-approval",
+    "-c",
+    "--config",
+    "-C",
+    "--cd",
+    "--enable",
+    "--disable",
+    "--env",
+    "-i",
+    "--image",
+    "--local-provider",
+    "-m",
+    "--model",
+    "--oss-provider",
+    "-p",
+    "--profile",
+    "--remote",
+    "--remote-auth-token-env",
+    "-s",
+    "--sandbox",
+}
 LABEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 PRIVATE_HOME_NAMES = {
     "auth.json",
@@ -51,6 +84,21 @@ class Identity:
     email: str
     account_id: str = field(repr=False)
     default_label: str
+
+
+def first_word(args: list[str]) -> str:
+    """The first argument that is no option or option's value: the command, or a prompt."""
+    skip_value = False
+    for arg in args:
+        if skip_value:
+            skip_value = False
+        elif arg == "--":
+            return ""
+        elif arg in GLOBAL_VALUE_OPTIONS:
+            skip_value = True
+        elif not arg.startswith("-"):
+            return arg
+    return ""
 
 
 def shared_home() -> Path:
@@ -216,11 +264,18 @@ def codex_binary() -> str:
     raise AccountsError("native Codex binary not found; set CODEX_REAL_BIN")
 
 
-def _read_response(process: subprocess.Popen[str], request_id: int, timeout: float) -> dict[str, Any]:
+def poll_binary() -> str:
+    """The Codex behind the guard, which refuses an app-server once the week is spent: for a quota poll, or a script
+    that only reads Codex's config."""
+    if not os.environ.get("CODEX_REAL_BIN") and PACKAGE_LAUNCHER.is_file():
+        return str(PACKAGE_LAUNCHER)
+    return codex_binary()
+
+
+def _read_response(process: subprocess.Popen[str], request_id: int, deadline: float) -> dict[str, Any]:
     assert process.stdout is not None
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ)
-    deadline = time.monotonic() + timeout
     try:
         while time.monotonic() < deadline:
             events = selector.select(max(0.0, deadline - time.monotonic()))
@@ -243,9 +298,11 @@ def _read_response(process: subprocess.Popen[str], request_id: int, timeout: flo
     raise AccountsError("Codex app-server did not return rate limits")
 
 
-def read_rate_limits(home: Path, binary: str, timeout: float = 10.0) -> dict[str, Any]:
+def read_rate_limits(home: Path, binary: str, timeout: float = 20.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
     env = os.environ.copy()
     env["CODEX_HOME"] = str(home)
+    env[POLLING] = "1"
     process = subprocess.Popen(
         [binary, "app-server", "--listen", "stdio://"],
         stdin=subprocess.PIPE,
@@ -270,11 +327,11 @@ def read_rate_limits(home: Path, binary: str, timeout: float = 10.0) -> dict[str
         }
         process.stdin.write(json.dumps(initialize) + "\n")
         process.stdin.flush()
-        _read_response(process, 0, timeout)
+        _read_response(process, 0, deadline)
         process.stdin.write(json.dumps({"method": "initialized", "params": {}}) + "\n")
         process.stdin.write(json.dumps({"id": 1, "method": "account/rateLimits/read"}) + "\n")
         process.stdin.flush()
-        return _read_response(process, 1, timeout)
+        return _read_response(process, 1, deadline)
     finally:
         process.terminate()
         try:
@@ -334,7 +391,7 @@ def banked_reset_credits(value: Any) -> dict[str, Any]:
 def poll_all(accounts: dict[str, dict[str, str]], binary: str | None = None) -> dict[str, dict[str, Any]]:
     if not accounts:
         return {}
-    binary = binary or codex_binary()
+    binary = binary or poll_binary()
     rows: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=min(4, len(accounts))) as executor:
         futures = {
@@ -390,17 +447,25 @@ def weekly_window(row: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def week_used(row: dict[str, Any]) -> float | None:
+    used = (weekly_window(row) or {}).get("used_percent")
+    return None if used is None else float(used)
+
+
 def is_fresh(row: dict[str, Any], now: float) -> bool:
     return not row.get("error") and now - float(row.get("fetched_at", 0)) <= USAGE_MAX_AGE_S
 
 
 def has_headroom(row: dict[str, Any]) -> bool:
+    used = week_used(row)
+    if used is not None and used >= WEEK_STOP_PCT:
+        return False
     return binding_usage(row) < 100 or has_credit_headroom(row)
 
 
 def has_credit_headroom(row: dict[str, Any]) -> bool:
-    # Past the plan's limits Codex draws on credits. Only a prepaid balance counts: a workspace
-    # reports has_credits with no balance, and that bills as it goes.
+    # Past a window shorter than the week Codex draws on credits. Only a prepaid balance counts: a
+    # workspace reports has_credits with no balance, and that bills as it goes.
     limits = row.get("rate_limits") if isinstance(row.get("rate_limits"), dict) else {}
     credits = limits.get("credits") if isinstance(limits.get("credits"), dict) else {}
     if limits.get("spend_control_reached"):
@@ -409,6 +474,11 @@ def has_credit_headroom(row: dict[str, Any]) -> bool:
         return float(credits.get("balance")) > 0
     except (TypeError, ValueError):
         return False
+
+
+def takes_work(row: dict[str, Any], now: float) -> bool:
+    """Whether a new session may start: a fresh reading that shows the week, with room left."""
+    return is_fresh(row, now) and week_used(row) is not None and has_headroom(row)
 
 
 def pick_account(
@@ -420,17 +490,19 @@ def pick_account(
     avoid: set[str] | None = None,
 ) -> str | None:
     avoid = avoid or set()
+    now = now or time.time()
     if mode.get("mode") == "set":
         label = mode.get("label", "")
-        return label if label in accounts and label not in avoid else None
-    now = now or time.time()
+        row = usage.get(label, {})
+        used = week_used(row)
+        open_week = is_fresh(row, now) and used is not None and used < WEEK_STOP_PCT
+        return label if label in accounts and label not in avoid and open_week else None
     fresh = [
         label
         for label in accounts
         if label not in avoid
         and label in usage
-        and is_fresh(usage[label], now)
-        and has_headroom(usage[label])
+        and takes_work(usage[label], now)
     ]
     return min(fresh, key=lambda label: (binding_usage(usage[label]), label), default=None)
 

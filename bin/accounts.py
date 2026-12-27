@@ -2690,7 +2690,7 @@ def codex_paced_rows(patterns: list[str], now: float) -> list[dict]:
                 "seven_day": week.get("used_percent"),
                 "seven_day_resets_at": week.get("resets_at"),
                 "stale": figure is None or now - float(figure["fetched_at"]) > STALE_AFTER_S,
-                "takes_work": codex_accounts.is_fresh(reading, now) and codex_accounts.has_headroom(reading),
+                "takes_work": codex_accounts.takes_work(reading, now),
             }
         )
     return rows
