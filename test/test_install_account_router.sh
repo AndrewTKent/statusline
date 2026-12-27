@@ -29,6 +29,7 @@ touch -t 200001010000 "$HOME/.zshrc"
 [ "$(readlink "$HOME/.local/bin/claude-router")" = "$HOME/.local/lib/statusline/claude-router.py" ]
 [ "$(readlink "$HOME/.accounts/bin/claude")" = "$HOME/.local/bin/claude-supervised" ]
 [ "$(readlink "$HOME/.local/bin/codex-accounts")" = "$HOME/.local/lib/statusline/codex_accounts.py" ]
+[ "$(readlink "$HOME/.local/bin/codex-guard")" = "$HOME/.local/lib/statusline/codex_guard.py" ]
 [ "$(readlink "$HOME/.local/bin/codex-router")" = "$HOME/.local/lib/statusline/codex-router.py" ]
 [ "$(readlink "$HOME/.local/bin/codex-account-session")" = "$HOME/.local/lib/statusline/codex-account-session.py" ]
 [ "$(readlink "$HOME/.local/bin/jobs-publish")" = "$HOME/.local/lib/statusline/remote_jobs.py" ]

@@ -18,7 +18,7 @@ if ! ls "$versions_dir"/* >/dev/null 2>&1; then
 fi
 
 mkdir -p "$local_bin" "$install_root" "$router_bin" "$codex_router_bin" "$(dirname -- "$zshrc")"
-for script in accounts.py claude-router.py codex_accounts.py codex-router.py codex-account-session.py remote_boards.py remote_jobs.py lane_ownership.py; do
+for script in accounts.py claude-router.py codex_accounts.py codex_guard.py codex-router.py codex-account-session.py remote_boards.py remote_jobs.py lane_ownership.py; do
     temp="$install_root/.$script.$$"
     cp "$repo_root/bin/$script" "$temp"
     chmod 755 "$temp"
@@ -27,6 +27,7 @@ done
 ln -sfn "$install_root/accounts.py" "$local_bin/accounts"
 ln -sfn "$install_root/claude-router.py" "$local_bin/claude-router"
 ln -sfn "$install_root/codex_accounts.py" "$local_bin/codex-accounts"
+ln -sfn "$install_root/codex_guard.py" "$local_bin/codex-guard"
 ln -sfn "$install_root/codex-router.py" "$local_bin/codex-router"
 ln -sfn "$install_root/codex-account-session.py" "$local_bin/codex-account-session"
 ln -sfn "$install_root/remote_jobs.py" "$local_bin/jobs-publish"

@@ -1,0 +1,16 @@
+# Template for the watcher that ends every Codex run once its account's week is spent, and puts the guard back at
+# the npm codex command when an npm install replaces it. install-agents.sh installs it into ~/.config/systemd/user/.
+
+[Unit]
+Description=End Codex runs once the week is spent
+
+[Service]
+Environment=HOME=__HOME__
+Environment=PATH=__HOME__/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 __HOME__/.local/lib/statusline/codex_guard.py watch
+Restart=always
+RestartSec=5
+CPUWeight=1000
+
+[Install]
+WantedBy=default.target

@@ -182,7 +182,8 @@ def write_account_snapshots(box, codex_shift):
     }
     codex = {
         "frees-at-4500": codex_row(limit(100, 4500)),
-        "frees-at-4200": codex_row(limit(50, 9800), limit(100, 4200)),
+        # Its week, which Codex is not used past from 99%.
+        "frees-at-4200": codex_row(limit(50, 9800), {**limit(99, 4200), "window_duration_mins": 10080}),
         "stale": codex_row(limit(100, 4100), fetched_at=1000),
         "errored": codex_row(limit(100, 4000), error="usage read failed"),
         "flagged": codex_row(limit(100, 4050)),

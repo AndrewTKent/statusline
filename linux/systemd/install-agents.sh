@@ -69,12 +69,28 @@ install_unit() {
     systemctl --user enable --now "$name.timer" || failed=1
 }
 
+# The guard stands at the npm install's codex command, so it has a job only where that install exists.
+install_guard() {
+    [ -e "${CODEX_GUARD_BIN:-/opt/npm-global/bin/codex}" ] || return 0
+    if ! "$HOME/.local/bin/codex-guard" install; then
+        echo "[!] codex-guard did not install: Codex can run past its week" >&2
+        failed=1
+    fi
+    sed "s#__HOME__#$HOME#g" "$UNIT_SRC/claude-codex-guard.service.template" > "$UNIT_DIR/claude-codex-guard.service" || failed=1
+    systemctl --user daemon-reload || failed=1
+    systemctl --user enable claude-codex-guard.service || failed=1
+    systemctl --user restart claude-codex-guard.service || failed=1
+}
+
 mkdir -p "$UNIT_DIR"
 case "$ACTION" in
     --remove|remove)
         remove_unit claude-accounts-poll
         remove_unit claude-codex-accounts-poll
         remove_unit claude-jobs-publish
+        systemctl --user disable --now claude-codex-guard.service >/dev/null 2>&1 || true
+        rm -f "$UNIT_DIR/claude-codex-guard.service"
+        [ ! -x "$HOME/.local/bin/codex-guard" ] || "$HOME/.local/bin/codex-guard" remove
         systemctl --user daemon-reload || true
         exit 0
         ;;
@@ -84,6 +100,7 @@ systemctl --user daemon-reload || failed=1
 install_unit claude-accounts-poll accounts
 install_unit claude-codex-accounts-poll codex-accounts
 install_unit claude-jobs-publish jobs-publish
+install_guard
 
 echo "Installed systemd user timers (boards every ${INTERVAL}s, jobs every ${JOBS_INTERVAL}s)"
 echo "  units:  $UNIT_DIR/claude-{,codex-}accounts-poll.{service,timer}"

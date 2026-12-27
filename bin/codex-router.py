@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import codex_accounts
+import codex_guard
 
 PASSTHROUGH_COMMANDS = {
     "agents",
@@ -41,25 +42,6 @@ PASSTHROUGH_COMMANDS = {
 }
 ROUTED_COMMANDS = {"exec", "review"}
 INTERACTIVE_COMMANDS = {"fork", "resume"}
-GLOBAL_VALUE_OPTIONS = {
-    "-a",
-    "--ask-for-approval",
-    "-c",
-    "--config",
-    "-C",
-    "--cd",
-    "--enable",
-    "--disable",
-    "-i",
-    "--image",
-    "-m",
-    "--model",
-    "--oss-provider",
-    "-p",
-    "--profile",
-    "-s",
-    "--sandbox",
-}
 POLL_INTERVAL_S = 60.0
 SUPERVISOR_INTERVAL_S = 2.0
 HANDOFF_THRESHOLD = 80.0
@@ -69,20 +51,8 @@ AUTH_STORE_OVERRIDE = 'cli_auth_credentials_store="file"'
 
 
 def command_name(args: list[str]) -> str:
-    skip_value = False
-    for arg in args:
-        if skip_value:
-            skip_value = False
-            continue
-        if arg == "--":
-            return ""
-        if arg in GLOBAL_VALUE_OPTIONS:
-            skip_value = True
-            continue
-        if arg.startswith("-"):
-            continue
-        return arg if arg in PASSTHROUGH_COMMANDS | ROUTED_COMMANDS | INTERACTIVE_COMMANDS else ""
-    return ""
+    word = codex_accounts.first_word(args)
+    return word if word in PASSTHROUGH_COMMANDS | ROUTED_COMMANDS | INTERACTIVE_COMMANDS else ""
 
 
 def should_route(args: list[str]) -> bool:
@@ -109,7 +79,7 @@ def global_args(args: list[str]) -> list[str]:
         if not arg.startswith("-"):
             break
         result.append(arg)
-        if arg in GLOBAL_VALUE_OPTIONS and index + 1 < len(args):
+        if arg in codex_accounts.GLOBAL_VALUE_OPTIONS and index + 1 < len(args):
             result.append(args[index + 1])
             index += 2
             continue
@@ -176,7 +146,10 @@ def select_initial() -> tuple[str, dict[str, str]]:
     codex_accounts.poll_all(accounts)
     label = codex_accounts.pick_account(accounts, codex_accounts.load_usage(), codex_accounts.load_mode())
     if not label:
-        raise codex_accounts.AccountsError("no Codex account has fresh quota headroom")
+        reasons = [codex_guard.start_refusal(account["home"]) for account in accounts.values()]
+        raise codex_accounts.AccountsError(
+            "; ".join(filter(None, reasons)) or "no Codex account has fresh quota headroom"
+        )
     home = Path(accounts[label]["home"])
     codex_accounts.ensure_profile(home)
     return label, accounts[label]

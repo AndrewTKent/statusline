@@ -4,6 +4,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -26,6 +27,16 @@ class CodexRouterTest(unittest.TestCase):
         self.assertTrue(codex_router.should_route([]))
         self.assertTrue(codex_router.should_route(["exec", "say hi"]))
         self.assertTrue(codex_router.should_route(["resume", "thread-id"]))
+
+    def test_a_refusal_says_why_the_guard_would_refuse(self) -> None:
+        with (
+            mock.patch.object(codex_router.codex_accounts, "load_registry", return_value={"team": {"home": "/tmp/team"}}),
+            mock.patch.object(codex_router.codex_accounts, "load_usage", return_value={}),
+            mock.patch.object(codex_router.codex_accounts, "poll_all"),
+            mock.patch.object(codex_router.codex_guard, "start_refusal", return_value="team's week is spent"),
+            self.assertRaisesRegex(codex_router.codex_accounts.AccountsError, "^team's week is spent$"),
+        ):
+            codex_router.select_initial()
 
     def test_resume_args_preserve_global_configuration(self) -> None:
         args = [
@@ -122,10 +133,12 @@ class CodexRouterTest(unittest.TestCase):
                         self.assertEqual(codex_router.handoff_target("work"), expected)
 
     def test_explicit_account_selection_still_hands_off(self) -> None:
+        window = {"used_percent": 20, "window_duration_mins": 10080}
+        usage = {"personal": {"fetched_at": time.time(), "rate_limits": {"primary": window}}}
         with (
             mock.patch.object(codex_router.codex_accounts, "load_registry", return_value={"work": {}, "personal": {}}),
             mock.patch.object(codex_router.codex_accounts, "load_mode", return_value={"mode": "set", "label": "personal"}),
-            mock.patch.object(codex_router.codex_accounts, "load_usage", return_value={}),
+            mock.patch.object(codex_router.codex_accounts, "load_usage", return_value=usage),
         ):
             self.assertEqual(codex_router.handoff_target("work"), "personal")
 

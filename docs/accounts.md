@@ -118,6 +118,43 @@ usage is at least 15 points lower. Poll errors, missing or stale weekly readings
 and short-window usage alone do not trigger a handoff. A hard `codex-accounts set`
 pin moves the thread on the next supervisor check.
 
+### Codex stops at its week
+
+Codex is never used past its week. Andrew, 2026-12-26 9:38pm PST: "ya never allow
+codex to be used after the 100% on the week". Neither credits, a prepaid balance
+included, nor a `codex-accounts set` pin reopens an account before its reset. The
+stop is at a reading of 99%: readings come in whole points and up to a minute late,
+and the fastest burn on record moved the week 0.6 points a minute. A shorter window
+keeps its own rules, a prepaid balance past it included.
+
+The router refuses such an account everywhere. On a Linux machine whose Codex is the
+npm install under `/opt/npm-global`, `codex-guard` (`bin/codex_guard.py`) also holds
+every start that does not go through the router:
+
+- **Starts.** The guard stands at the npm `codex` command and runs the real Codex
+  behind it. A command that can call the model needs a reading of its account's week
+  at most a minute old, and takes one itself when there is none. A spent week, a
+  reading it cannot get, or a home no account owns exits 75 with the reason and the
+  reset. `login`, `--version`, `mcp`, `features` and the like always run.
+- **Running sessions.** The `claude-codex-guard` user service looks every 2 seconds
+  and ends every Codex that can call the model once the week is spent, nested ones
+  and copies run from an npx cache included. It reads the usage board, polls when
+  that is over 30 seconds old, and uses a running session's own stream when that is
+  fresher.
+- **A gap in readings.** A running session goes on through a gap for one minute per
+  point left before 99%, and never past five minutes.
+- **Lanes.** Before it ends a run whose environment names a `PHOTON_HANDOFF_DIR`, it
+  writes why, and the commands the run had going, to that lane's `progress.md`, and
+  the reason to `codex-ended`.
+- **Updates.** An npm install puts its own link back over the guard; the service
+  replaces it at its next look.
+
+| Command | What it does |
+|---------|---------------|
+| `codex-guard status` | Say whether the guard is in place, and whether each account may start |
+| `codex-guard install` | Put the guard at the npm command (`install-account-router.sh` does this) |
+| `codex-guard remove` | Give the npm command back to npm |
+
 Inside Claude Code, prefix these with `!` (for example,
 `!accounts set acme-max`). Set `"respondToBashCommands": false` in
 `~/.claude/settings.json` so the switch does not trigger an LLM response.
@@ -255,7 +292,8 @@ left before the weekly reset".
   its burn is short of what its share holds for the hours up to three hours
   from now, by the same hour weights; the board marks it `[paced, ahead of
   today's pace]` meanwhile. A Claude account's crowd is held back by the room
-  it has per session (below); nothing holds Codex passes back, and a pass runs
+  it has per session (below); nothing holds Codex passes back before the
+  week is spent, and a pass runs
   for hours, so a share open all morning let the morning's passes burn the
   whole day's and the next days' too. On this week's replay, the Codex account
   ran out 93 hours before its reset on the whole-day share and 23 hours before
