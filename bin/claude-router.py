@@ -87,10 +87,21 @@ REPORTED_NOTICE = (
 COPY_TIMEOUT_S = 120
 # How long an idle session whose quiet move could not be a copy is left before another is looked for.
 QUIET_MOVE_RETRY_S = 1800.0
+LAST_RESORT_ASK = (
+    " {label} is this machine's last-resort account: once another account can take work again, the"
+    " next turn that ends with nothing running moves this lane there, started fresh from brief.md"
+    " with nothing of this conversation. So before you end any turn, bring progress.md in"
+    " {handoff_dir} up to date: what is done, what was ruled out and why, the decisions, the next step."
+)
+# How long a session at rest waits before the board is asked again for an account to move it to.
+REST_RETRY_S = 60.0
+# The end of a transcript: far more than the bookkeeping lines Claude Code writes after a turn.
+TRANSCRIPT_TAIL_BYTES = 65536
 HANDOFF_REASONS = {
     "session": "session limit",
     "fable": "fable limit",
     "removed": "account removed from this machine",
+    "returned": "another account can take work again",
 }
 HOLD_NOTICE = (
     "The account router held this session from {start} to {end} because no"
@@ -474,7 +485,14 @@ def transcript_size(path: Path | None) -> int:
 
 def handoff_notice(old_label: str, new_label: str, limit_kind: str | None) -> str:
     reason = HANDOFF_REASONS.get(limit_kind or "", "routing change")
-    return HANDOFF_NOTICE.format(old=old_label, new=new_label, reason=reason)
+    return HANDOFF_NOTICE.format(old=old_label, new=new_label, reason=reason) + last_resort_ask(new_label)
+
+
+def last_resort_ask(label: str) -> str:
+    """What a lane landing on a last-resort account is told, since it leaves by starting over."""
+    if lane_brief() is None or not accounts.is_last_resort(label):
+        return ""
+    return LAST_RESORT_ASK.format(label=label, handoff_dir=os.environ["PHOTON_HANDOFF_DIR"])
 
 
 def handoff_brief_path(session_id: str) -> Path:
@@ -586,6 +604,35 @@ def cache_cold(session_id: str | None, now: float) -> bool:
         return all(now - path.stat().st_mtime >= CACHE_COLD_S for path in session_dir.rglob("*"))
     except OSError:
         return False
+
+
+def at_rest(transcript: Path | None) -> bool:
+    """Whether the session's last turn has ended with no message queued for another and no agent or
+    Workflow of its own still running, as Claude Code records at the end of each turn."""
+    if transcript is None:
+        return False
+    try:
+        with transcript.open("rb") as handle:
+            handle.seek(max(0, transcript.stat().st_size - TRANSCRIPT_TAIL_BYTES))
+            lines = handle.read().splitlines()
+    except OSError:
+        return False
+    queued = 0
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") == "queue-operation":
+            queued += 1 if row.get("operation") == "enqueue" else -1
+        elif row.get("type") in {"user", "assistant"}:
+            return False
+        elif row.get("subtype") == "turn_duration":
+            running = row.get("pendingWorkflowCount") or row.get("pendingBackgroundAgentCount")
+            return queued <= 0 and not running
+    return False
 
 
 def in_flight_workflows(session_id: str | None) -> list[dict]:
@@ -803,6 +850,13 @@ def lane_brief() -> str | None:
         return (Path(os.environ["PHOTON_HANDOFF_DIR"]) / "brief.md").read_text().strip() or None
     except (KeyError, OSError):
         return None
+
+
+def lane_at_work() -> bool:
+    """Whether this router runs a lane that has not reported: one that has needs no more turns."""
+    if lane_brief() is None:
+        return False
+    return not remote_jobs.report_status(Path(os.environ["PHOTON_HANDOFF_DIR"]) / remote_jobs.REPORT_FILE)
 
 
 def account_move_args(
@@ -1078,6 +1132,7 @@ def session_limit_route(
     current_family: str,
     limit_kind: str,
     router_pid: int,
+    to_last_resort: bool = True,
 ) -> tuple[dict, str | None] | None:
     if limit_kind == "fable" and current_family != "fable":
         return None
@@ -1085,6 +1140,7 @@ def session_limit_route(
         avoid_labels={selected["label"]},
         require_fable=current_family == "fable",
         lease_pid=router_pid,
+        to_last_resort=to_last_resort,
     )
     if (
         next_profile is not None
@@ -1102,6 +1158,7 @@ def session_limit_route(
         require_fable=False,
         prefer_fable=False,
         lease_pid=router_pid,
+        to_last_resort=to_last_resort,
     )
     if (
         next_profile is not None
@@ -1401,6 +1458,7 @@ def run_supervised(args: list[str]) -> int:
     accounts_loaded_mtime = accounts_mtime()
     tty_mode = terminal_mode()
     stays_put, stays_put_until = None, 0.0
+    rest_retry_at = 0.0
     try:
         while True:
             if waiting_mode_generation is not None:
@@ -1516,6 +1574,7 @@ def run_supervised(args: list[str]) -> int:
                     hard_limit_kind = None
                 hard_limit_reached = hard_limit_kind is not None
                 limit_family = "fable" if in_process_fallback else current_family
+                rests_at_wall = False
                 directory_removed = working_directory() is None
                 # A pick that cannot be followed must not move the session's lease.
                 plan_lease_pid = None if directory_removed else router_pid
@@ -1527,12 +1586,28 @@ def run_supervised(args: list[str]) -> int:
                         # The child crosses its fable wall itself.
                         limit_rejected = None
                 elif hard_limit_reached:
-                    limit_route = session_limit_route(
-                        selected,
-                        limit_family,
-                        hard_limit_kind,
-                        router_pid,
-                    )
+                    if (
+                        hard_limit_kind == "session"
+                        and not limit_rejected
+                        and at_rest(transcript_path)
+                        and accounts.last_resort_patterns()
+                    ):
+                        # It needs no quota until its next turn, so it neither takes the last resort nor
+                        # stops to hold: it stays open, where a message can still start that turn.
+                        limit_route = None
+                        if time.monotonic() >= rest_retry_at:
+                            rest_retry_at = time.monotonic() + REST_RETRY_S
+                            limit_route = session_limit_route(
+                                selected, limit_family, hard_limit_kind, router_pid, to_last_resort=False
+                            )
+                        rests_at_wall = limit_route is None
+                    else:
+                        limit_route = session_limit_route(
+                            selected,
+                            limit_family,
+                            hard_limit_kind,
+                            router_pid,
+                        )
                 elif limit_rejected:
                     limit_route = session_limit_route(
                         selected,
@@ -1549,6 +1624,8 @@ def run_supervised(args: list[str]) -> int:
                         current_family,
                     )
                     last_heartbeat = now
+                if rests_at_wall:
+                    continue
                 if hard_limit_reached and (not session_id or limit_route is None):
                     if not hold_for_reset and os.environ.get("ACCOUNTS_STRICT_QUOTA") != "1":
                         continue
@@ -1576,7 +1653,8 @@ def run_supervised(args: list[str]) -> int:
                             next_model,
                             current_effort,
                             relaunch_message(
-                                hold_notice(held_from, time.time(), hold_reason(hard_limit_kind)),
+                                hold_notice(held_from, time.time(), hold_reason(hard_limit_kind))
+                                + last_resort_ask(next_profile["label"]),
                                 brief_prompt,
                                 in_flight_workflows(session_id),
                                 left_running,
@@ -1611,6 +1689,7 @@ def run_supervised(args: list[str]) -> int:
                 # declined, so a move waiting on a Workflow is still planned next tick.
                 move_generation = applied_mode_generation
                 quiet_move = False
+                returning = False
                 if hard_limit_reached:
                     next_profile, next_override = limit_route
                     next_model = next_override or current_model
@@ -1704,6 +1783,31 @@ def run_supervised(args: list[str]) -> int:
                         ):
                             applied_mode_generation = mode_generation
                             continue
+                    elif (
+                        mode.get("mode") != "set"
+                        and lane_at_work()
+                        and at_rest(transcript_path)
+                        and time.monotonic() >= rest_retry_at
+                        and accounts.last_resort_return_due(selected["label"])
+                        and not background_shells(child.pid)
+                        and not in_flight_workflows(session_id)
+                    ):
+                        # The one move made only because another account opened up: the last resort is
+                        # left as soon as it can be, while nothing the stop would kill is running.
+                        rest_retry_at = time.monotonic() + REST_RETRY_S
+                        next_profile = accounts.select_profile(
+                            avoid_labels={selected["label"]},
+                            require_fable=current_family == "fable",
+                            lease_pid=plan_lease_pid,
+                            depart_from=selected["label"],
+                            room_per_session=accounts.RETURN_ROOM_PER_SESSION,
+                        )
+                        if next_profile is None or not at_rest(transcript_path):
+                            # No account has room for it, or a turn began while one was being picked.
+                            continue
+                        returning = True
+                        next_model = model_override or current_model
+                        next_override = model_override
                     elif (
                         mode.get("mode") == "fable"
                         and current_family != "fable"
@@ -1880,7 +1984,7 @@ def run_supervised(args: list[str]) -> int:
                         handoff_notice(
                             selected["label"],
                             next_profile["label"],
-                            moved_by,
+                            "returned" if returning else moved_by,
                         )
                         if accounts.handoff_notice_enabled() and not quiet_move
                         else None,

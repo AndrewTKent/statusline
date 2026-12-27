@@ -611,12 +611,14 @@ def test_generic_session_limit_on_fable_falls_back_to_general(monkeypatch):
             "avoid_labels": {"first"},
             "require_fable": True,
             "lease_pid": 123,
+            "to_last_resort": True,
         },
         {
             "avoid_labels": {"first"},
             "require_fable": False,
             "prefer_fable": False,
             "lease_pid": 123,
+            "to_last_resort": True,
         },
     ]
 
@@ -5745,3 +5747,146 @@ class TestTheBinaryARouterStarts:
         )
 
         assert process.communicate(timeout=15)[0] == f"{process.pid} --resume s-1\n"
+
+
+TURN_ENDED = {"type": "system", "subtype": "turn_duration", "durationMs": 1200}
+ANSWER = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}
+QUEUED = {"type": "queue-operation", "operation": "enqueue"}
+UNQUEUED = {"type": "queue-operation", "operation": "remove"}
+MID_TURN = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}
+
+
+@pytest.mark.parametrize(
+    ("rows", "rests"),
+    [
+        ([ANSWER, TURN_ENDED, {"type": "mode"}], True),
+        ([ANSWER, TURN_ENDED, QUEUED, UNQUEUED], True),
+        ([TURN_ENDED, MID_TURN], False),
+        ([ANSWER, TURN_ENDED, QUEUED], False),
+        ([ANSWER, {**TURN_ENDED, "pendingBackgroundAgentCount": 1}], False),
+        ([ANSWER, {**TURN_ENDED, "pendingWorkflowCount": 1}], False),
+        ([], False),
+    ],
+    ids=["ended", "queue-emptied", "mid-turn", "message-queued", "subagent-running", "workflow-running", "empty"],
+)
+def test_a_session_rests_only_between_turns_with_nothing_of_its_own_running(tmp_path, rows, rests):
+    transcript = tmp_path / "s.jsonl"
+    transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    assert claude_router.at_rest(transcript) is rests
+
+
+class TestLastResortMoves:
+    """FIRST is the last-resort account and SECOND the one that can take work again, or the reverse."""
+
+    @pytest.fixture
+    def supervise(self, monkeypatch, tmp_path):
+        def run(rows, *, lane=True, report=None, shells=(), room=True, at_wall=False, last="first", rejected=False):
+            session_id = str(uuid.uuid4())
+            launches, handoffs, _polls = _fallback_harness(
+                monkeypatch, session_id, {"mode": "auto", "label": None}, ticks=4
+            )
+            transcript = tmp_path / f"{session_id}.jsonl"
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in [owned_by("o1"), *rows]))
+            monkeypatch.delenv("PHOTON_HANDOFF_DIR", raising=False)
+            if lane:
+                (tmp_path / "brief.md").write_text("Fix the widget.\n")
+                monkeypatch.setenv("PHOTON_HANDOFF_DIR", str(tmp_path))
+            if report:
+                (tmp_path / "report.md").write_text(report)
+            asked = []
+
+            def select(**kw):
+                asked.append(kw)
+                if kw.get("depart_from"):
+                    return SECOND if room and kw.get("room_per_session") else None
+                if kw.get("avoid_labels"):
+                    return SECOND if kw["to_last_resort"] else None
+                return FIRST
+
+            router = claude_router
+            monkeypatch.setattr(router.accounts, "select_profile", select)
+            monkeypatch.setattr(router.accounts, "last_resort_patterns", lambda: [last])
+            monkeypatch.setattr(router.accounts, "last_resort_return_due", lambda label: label == last and not at_wall)
+            monkeypatch.setattr(router.accounts, "profile_near_wall", lambda _l: False)
+            monkeypatch.setattr(router.accounts, "rehome_wanted", lambda _l: False)
+            monkeypatch.setattr(router.accounts, "hold_for_reset_enabled", lambda: True)
+            monkeypatch.setattr(router.accounts, "handoff_notice_enabled", lambda: True)
+            monkeypatch.setattr(router.accounts, "hard_session_limit_enabled", lambda: True)
+            monkeypatch.setattr(
+                router.accounts, "profile_session_limit_reached", lambda label: at_wall and label == "first"
+            )
+            monkeypatch.setattr(router.accounts, "mark_session_limit", lambda *_a: None)
+            monkeypatch.setattr(
+                router, "read_new_session_limit",
+                lambda _path, offset, **_kw: ("session" if rejected and len(launches) == 1 else None, offset),
+            )
+            monkeypatch.setattr(router, "hold_for_route", lambda *_a: pytest.fail("held"))
+            monkeypatch.setattr(router, "session_transcript_path", lambda _s: transcript)
+            monkeypatch.setattr(router, "background_shells", lambda _pid: list(shells))
+            monkeypatch.setattr(router, "copy_session", lambda *_: "a-copy")
+            monkeypatch.setattr(
+                router, "read_router_state", lambda _p: {"session_id": session_id, "model": "Opus 5"}
+            )
+            assert router.run_supervised([]) == 0
+            assert len(handoffs) == len(launches) - 1
+            return [launch[0] for launch in launches], asked
+
+        return run
+
+    def test_a_lane_at_rest_goes_back_by_a_fresh_start(self, supervise):
+        launched, _asked = supervise([ANSWER, TURN_ENDED])
+
+        assert len(launched) == 2
+        assert "--resume" not in launched[1]
+        assert "(another account can take work again)" in launched[1][-1]
+        assert launched[1][-1].endswith("Fix the widget.")
+
+    @pytest.mark.parametrize(
+        ("rows", "options"),
+        [
+            ([TURN_ENDED, MID_TURN], {}),
+            ([ANSWER, TURN_ENDED], {"shells": [{"pid": 7, "task": "t", "output": "/o"}]}),
+            ([ANSWER, TURN_ENDED], {"lane": False}),
+            ([ANSWER, TURN_ENDED], {"report": "status: done\n"}),
+            ([ANSWER, TURN_ENDED], {"room": False}),
+            ([ANSWER, TURN_ENDED], {"last": "second"}),
+        ],
+        ids=["mid-turn", "shell-running", "not-a-lane", "reported", "no-room", "on-an-ordinary-account"],
+    )
+    def test_anything_else_stays_where_it_is(self, supervise, rows, options):
+        launched, _asked = supervise(rows, **options)
+
+        assert len(launched) == 1
+
+    def test_a_turn_that_begins_during_the_pick_is_not_cut_off(self, supervise, monkeypatch):
+        looks = iter([True, False])
+        monkeypatch.setattr(claude_router, "at_rest", lambda _t: next(looks, False))
+
+        launched, _asked = supervise([ANSWER, TURN_ENDED])
+
+        assert len(launched) == 1
+
+    def test_a_lane_with_no_room_to_go_back_asks_again_only_after_a_minute(self, supervise):
+        _launched, asked = supervise([ANSWER, TURN_ENDED], room=False)
+
+        assert len([kw for kw in asked if kw.get("room_per_session")]) == 1
+
+    def test_an_idle_session_at_a_wall_stays_open_and_off_the_last_resort(self, supervise):
+        launched, asked = supervise([ANSWER, TURN_ENDED], at_wall=True, last="second")
+
+        assert len(launched) == 1
+        assert [kw["to_last_resort"] for kw in asked if kw.get("avoid_labels")] == [False]
+
+    @pytest.mark.parametrize(
+        ("rows", "rejected"),
+        [([TURN_ENDED, MID_TURN], False), ([ANSWER, TURN_ENDED], True)],
+        ids=["in-a-turn", "its-turn-was-refused"],
+    )
+    def test_a_session_that_needs_a_turn_takes_the_last_resort_and_is_asked_for_notes(
+        self, supervise, tmp_path, rows, rejected
+    ):
+        launched, _asked = supervise(rows, at_wall=True, last="second", rejected=rejected)
+
+        assert len(launched) == 2
+        assert f"bring progress.md in {tmp_path} up to date" in launched[1][-1]
