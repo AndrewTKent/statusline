@@ -153,6 +153,7 @@ every start that does not go through the router:
 |---------|---------------|
 | `codex-guard status` | Say whether the guard is in place, and whether each account may start |
 | `codex-guard install` | Put the guard at the npm command (`install-account-router.sh` does this) |
+| `codex-guard behind` | Print the Codex behind the guard, for a script that reads its config and calls no model |
 | `codex-guard remove` | Give the npm command back to npm |
 
 Inside Claude Code, prefix these with `!` (for example,

@@ -265,7 +265,8 @@ def codex_binary() -> str:
 
 
 def poll_binary() -> str:
-    """The Codex a quota poll runs: past the guard, which refuses an app-server once the week is spent."""
+    """The Codex behind the guard, which refuses an app-server once the week is spent: for a quota poll, or a script
+    that only reads Codex's config."""
     if not os.environ.get("CODEX_REAL_BIN") and PACKAGE_LAUNCHER.is_file():
         return str(PACKAGE_LAUNCHER)
     return codex_binary()

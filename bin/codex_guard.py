@@ -412,9 +412,12 @@ def main() -> None:
         raise SystemExit(0)
     if command == "status":
         raise SystemExit(status())
+    if command == "behind":
+        print(codex_accounts.poll_binary())
+        raise SystemExit(0)
     if command == "watch":
         watch()
-    print("usage: codex-guard install | remove | status | watch", file=sys.stderr)
+    print("usage: codex-guard install | remove | status | behind | watch", file=sys.stderr)
     raise SystemExit(2)
 
 

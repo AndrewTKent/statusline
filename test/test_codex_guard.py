@@ -329,6 +329,11 @@ def test_remove_restores_the_npm_command(box, watched):
     assert box.command.resolve() == box.package
 
 
+def test_behind_names_the_codex_the_guard_stands_for(box):
+    named = subprocess.run([sys.executable, BIN / "codex_guard.py", "behind"], env=box.env, capture_output=True, text=True, check=False)
+    assert named.stdout.strip() == str(box.package)
+
+
 def test_a_poll_reads_a_spent_account_past_the_guard(box):
     box.board(100)
     box.serve(100)
