@@ -7491,10 +7491,10 @@ class TestLastResort:
         ],
         ids=["past-its-share-of-today", "past-the-ceiling-for-new-work"],
     )
-    def test_a_team_account_with_quota_left_takes_the_work_first(self, tmp_path, monkeypatch, rows, spent):
+    def test_a_team_account_with_quota_left_takes_the_work_first(self, tmp_path, monkeypatch, capsys, rows, spent):
         self._board(tmp_path, monkeypatch, rows, spent=spent)
 
-        assert self._picked() == "team-2"
+        assert (self._picked(), TestPacedRouting._lead(None, capsys)) == ("team-2", "claude team-2")
 
     def test_a_stale_account_does_not_hold_back_a_team_past_its_share(self, tmp_path, monkeypatch):
         self._board(
@@ -7517,7 +7517,13 @@ class TestLastResort:
         assert accounts.any_authenticated_profile(avoid_labels={"team-1", "team-2", "max-1"}) is None
 
     def test_accounts_out_of_rotation_do_not_keep_it_closed(self, tmp_path, monkeypatch):
-        self._board(tmp_path, monkeypatch, {"team-1": (0.0, 1.0), "team-2": (0.0, 1.0)})
+        # The poll skips a login that is gone, so its last reading is an old one.
+        self._board(
+            tmp_path,
+            monkeypatch,
+            {"team-1": (0.0, 1.0), "team-2": (0.0, 1.0)},
+            seen_ago={"team-2": accounts.STALE_AFTER_S + 60},
+        )
         monkeypatch.setattr(accounts, "excluded_labels", lambda: {"team-1"})
         monkeypatch.setattr(accounts, "entry_needs_login", lambda entry, _now: entry["email"] == "team-2@x")
 
@@ -7547,7 +7553,7 @@ class TestLastResort:
         assert self._picked() == picked
 
     def test_a_conf_that_cannot_be_read_in_time_does_not_open_it(self, tmp_path, monkeypatch):
-        self._board(tmp_path, monkeypatch, {"team-2": (30.0, 40.0)})
+        self._board(tmp_path, monkeypatch, {"team-2": (30.0, 40.0), "max-3": (None, 5.0)})
         monkeypatch.setattr(accounts, "_read_conf_var", lambda _name: None)
 
         assert self._picked() == "team-2"

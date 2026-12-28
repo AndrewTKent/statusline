@@ -134,6 +134,10 @@
 # for one only this machine spends. On a paced account, by its board name
 # (<label>-codex for Codex), it burns that account's whole week unpaced.
 # ACCOUNTS_RUN_TO_WALL="acme-max-1"
+# Accounts used only when every other Claude account is at its five-hour or
+# weekly wall, signed out or excluded, and left as soon as one can take work
+# again. Outranks ACCOUNTS_ROUTE_ORDER. Keep it a plain line of its own.
+# ACCOUNTS_LAST="acme-max-3"
 # Which kind of account `accounts lead` names first: codex, claude or auto
 # (default: the paced lead, then Claude, then Codex). The other kind takes work
 # only when the preferred one has no account that can. Set with `accounts prefer`.
