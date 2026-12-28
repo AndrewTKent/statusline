@@ -7445,3 +7445,187 @@ class TestBoardSchedule:
         monkeypatch.setenv("TZ", "UTC")
         monkeypatch.setenv("STATUSLINE_TZ", "Asia/Tokyo")
         assert str(accounts.board_zone()) == "Asia/Tokyo"
+
+
+LAST_CONF = 'ACCOUNTS_PACED="team-*"\nACCOUNTS_ROUTE_ORDER="max-*"\nACCOUNTS_LAST="max-3"\n'
+
+
+class TestLastResort:
+    """team-* paced and max-1 ordinary; max-3 is the last resort, though the route order puts max-* first."""
+
+    def _board(self, tmp_path, monkeypatch, rows, *, conf=LAST_CONF, spent=(), sessions=None, seen_ago=None):
+        """ROWS is label -> (five_hour, seven_day); a SPENT team has used its share of today."""
+        board = {
+            **{"team-1": (100.0, 40.0), "team-2": (100.0, 40.0), "max-1": (None, 100.0), "max-3": (None, 50.0)},
+            **rows,
+        }
+        resets = {}
+        for label, figures in board.items():
+            resets |= TestPacedRouting._account(label, *figures, 3.0, seen_ago=(seen_ago or {}).get(label, 0.0))
+        ledger = TestPacedRouting._spent_today({label: (board[label][1] - 5.0, 1.0) for label in spent}) if spent else None
+        TestPacedRouting._board(None, tmp_path, monkeypatch, resets, conf=conf, ledger=ledger)
+        leases = [
+            {"pid": pid, "label": label}
+            for label, count in (sessions or {}).items()
+            for pid in range(count)
+        ]
+        monkeypatch.setattr(accounts, "load_session_leases", lambda *_args: leases)
+        monkeypatch.setattr(accounts, "confirm_stale_candidate", lambda **_kw: False)
+        return resets
+
+    @staticmethod
+    def _picked(**kwargs):
+        picked = accounts.select_profile(**kwargs)
+        return picked and picked["label"]
+
+    def test_it_opens_once_every_other_account_is_at_a_wall(self, tmp_path, monkeypatch):
+        self._board(tmp_path, monkeypatch, {"team-2": (accounts.HARD_WALL_PCT, 40.0)})
+
+        assert self._picked() == "max-3"
+
+    @pytest.mark.parametrize(
+        ("rows", "spent"),
+        [
+            ({"team-2": (30.0, 40.0)}, ("team-1", "team-2")),
+            ({"team-2": (accounts.RATE_CAP_PCT + 10.0, 40.0)}, ()),
+        ],
+        ids=["past-its-share-of-today", "past-the-ceiling-for-new-work"],
+    )
+    def test_a_team_account_with_quota_left_takes_the_work_first(self, tmp_path, monkeypatch, rows, spent):
+        self._board(tmp_path, monkeypatch, rows, spent=spent)
+
+        assert self._picked() == "team-2"
+
+    def test_a_stale_account_does_not_hold_back_a_team_past_its_share(self, tmp_path, monkeypatch):
+        self._board(
+            tmp_path,
+            monkeypatch,
+            {"team-2": (30.0, 40.0), "max-1": (None, 10.0)},
+            spent=("team-1", "team-2"),
+            seen_ago={"max-1": accounts.STALE_AFTER_S + 60},
+        )
+
+        assert self._picked() == "team-2"
+
+    @pytest.mark.parametrize("unread", ["stale", "no-weekly-figure"])
+    def test_a_reading_that_proves_nothing_keeps_it_closed(self, tmp_path, monkeypatch, unread):
+        figures = {"stale": (100.0, 40.0), "no-weekly-figure": (10.0, None)}[unread]
+        seen_ago = {"team-2": accounts.STALE_AFTER_S + 60} if unread == "stale" else {}
+        self._board(tmp_path, monkeypatch, {"team-2": figures}, seen_ago=seen_ago)
+
+        assert self._picked() is None
+        assert accounts.any_authenticated_profile(avoid_labels={"team-1", "team-2", "max-1"}) is None
+
+    def test_accounts_out_of_rotation_do_not_keep_it_closed(self, tmp_path, monkeypatch):
+        self._board(tmp_path, monkeypatch, {"team-1": (0.0, 1.0), "team-2": (0.0, 1.0)})
+        monkeypatch.setattr(accounts, "excluded_labels", lambda: {"team-1"})
+        monkeypatch.setattr(accounts, "entry_needs_login", lambda entry, _now: entry["email"] == "team-2@x")
+
+        assert self._picked() == "max-3"
+
+    def test_a_login_found_dead_at_the_pick_opens_it_in_the_same_pick(self, tmp_path, monkeypatch):
+        self._board(tmp_path, monkeypatch, {"team-2": (0.0, 1.0)})
+        monkeypatch.setattr(accounts, "save_blobs", lambda _blobs: None)
+        monkeypatch.setattr(
+            accounts, "verify_entry_auth", lambda label, *_args: "dead" if label == "team-2" else "ok"
+        )
+
+        assert self._picked() == "max-3"
+
+    @pytest.mark.parametrize(
+        ("conf", "picked"),
+        [
+            (LAST_CONF, None),
+            (LAST_CONF.replace('"team-*"', '"team-* max-3"'), None),
+            (LAST_CONF + 'ACCOUNTS_RUN_TO_WALL="max-3"\n', "max-3"),
+        ],
+        ids=["ordinary", "paced-too", "run-to-wall"],
+    )
+    def test_it_stops_at_90_percent_of_its_week_unless_run_to_its_wall(self, tmp_path, monkeypatch, conf, picked):
+        self._board(tmp_path, monkeypatch, {"max-3": (None, accounts.SEVEN_DAY_CAP_PCT + 1)}, conf=conf)
+
+        assert self._picked() == picked
+
+    def test_a_conf_that_cannot_be_read_in_time_does_not_open_it(self, tmp_path, monkeypatch):
+        self._board(tmp_path, monkeypatch, {"team-2": (30.0, 40.0)})
+        monkeypatch.setattr(accounts, "_read_conf_var", lambda _name: None)
+
+        assert self._picked() == "team-2"
+
+    def test_a_reset_sends_the_next_session_back_to_the_team_account(self, tmp_path, monkeypatch, capsys):
+        resets = self._board(tmp_path, monkeypatch, {})
+        assert (self._picked(), TestPacedRouting._lead(None, capsys)) == ("max-3", "claude max-3")
+
+        reopened = datetime.fromtimestamp(time.time() - 30, tz=timezone.utc).isoformat()
+        resets["team-1@x|org-team-1"] |= {"five_hour_reset": reopened, "last_seen": time.time() - 60}
+
+        assert (self._picked(), TestPacedRouting._lead(None, capsys)) == ("team-1", "claude team-1")
+
+    def test_a_fable_session_goes_to_it_once_open_and_not_to_a_walled_account(self, tmp_path, monkeypatch):
+        resets = self._board(tmp_path, monkeypatch, {})
+        for row in resets.values():
+            row["fable_pct"] = 5.0
+
+        assert self._picked(require_fable=True) == "max-3"
+
+    def test_a_session_short_of_its_wall_never_leaves_for_it(self, tmp_path, monkeypatch):
+        self._board(tmp_path, monkeypatch, {"team-1": (accounts.HARD_WALL_PCT + 1, 40.0)})
+
+        assert accounts.handoff_target("team-1", require_fable=False) is None
+
+    def test_a_session_that_needs_no_turn_is_not_placed_on_it(self, tmp_path, monkeypatch):
+        self._board(tmp_path, monkeypatch, {})
+
+        assert self._picked(to_last_resort=False) is None
+
+    @pytest.mark.parametrize(
+        ("sessions", "target"),
+        [
+            ({"team-1": 10, "team-2": 25}, "team-1"),
+            ({"team-1": 26, "team-2": 25}, "team-2"),
+            ({"team-1": 26, "team-2": 26}, None),
+        ],
+        ids=["the-emptier-one", "the-one-with-room", "no-room-for-another"],
+    )
+    def test_a_lane_goes_back_only_where_every_session_would_have_room(self, tmp_path, monkeypatch, sessions, target):
+        self._board(tmp_path, monkeypatch, {"team-1": (0.0, 10.0), "team-2": (0.0, 10.0)}, sessions=sessions)
+
+        back = self._picked(depart_from="max-3", room_per_session=accounts.RETURN_ROOM_PER_SESSION)
+
+        assert back == target
+
+    @pytest.mark.parametrize(
+        ("label", "team_2", "due"),
+        [("max-3", (0.0, 40.0), True), ("max-3", (100.0, 40.0), False), ("max-1", (0.0, 40.0), False)],
+        ids=["another-has-quota", "the-others-are-out", "an-ordinary-account"],
+    )
+    def test_a_return_is_due_once_another_account_can_take_a_session(self, tmp_path, monkeypatch, label, team_2, due):
+        self._board(tmp_path, monkeypatch, {"team-2": team_2})
+
+        assert accounts.last_resort_return_due(label) is due
+
+    @pytest.mark.parametrize(
+        ("rows", "line"),
+        [
+            ({"team-2": (30.0, 40.0)}, "closed: team-2 still has quota"),
+            ({"team-2": (10.0, None)}, "closed: no fresh reading of team-2"),
+            ({}, "open: every other Claude account is at its wall, signed out or excluded"),
+            ({"max-3": (None, 95.0)}, "closed: the others are out, and so is it"),
+        ],
+        ids=["quota-left", "unread", "open", "itself-out"],
+    )
+    def test_status_says_whether_it_is_open_and_why(self, tmp_path, monkeypatch, capsys, rows, line):
+        self._board(tmp_path, monkeypatch, rows)
+
+        accounts.cmd_status(types.SimpleNamespace())
+
+        printed = capsys.readouterr().out.splitlines()
+        assert [text for text in printed if text.startswith(f"last resort: max-3 — {line}")]
+
+    def test_unset_leaves_the_route_order_as_it_was(self, tmp_path, monkeypatch, capsys):
+        self._board(tmp_path, monkeypatch, {}, conf=LAST_CONF.replace('ACCOUNTS_LAST="max-3"\n', ""), spent=("team-1", "team-2"))
+
+        accounts.cmd_status(types.SimpleNamespace())
+
+        assert self._picked() == "max-3"
+        assert "last resort" not in capsys.readouterr().out

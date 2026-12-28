@@ -535,7 +535,9 @@ def route_order() -> list[str]:
 
 def route_group(row: dict, order: list[str]) -> int:
     """Index of the first pattern the row's label matches. A label that matches none, or an
-    account past the ceilings for receiving work, goes after them all."""
+    account past the ceilings for receiving work, goes after them all, a last-resort one behind it."""
+    if row.get("last_resort"):
+        return len(order) + 1
     if not takes_general_work(row):
         return len(order)
     return next(
@@ -2098,6 +2100,9 @@ def route_rows(
     resets = load_resets()
     session_limits = load_session_limits(now_ts)
     to_wall = run_to_wall_patterns()
+    last_resort_labels = last_resort_patterns()
+    # Being paced does not lift a last-resort account's weekly stop; only its own name in ACCOUNTS_RUN_TO_WALL does.
+    last_resort_to_wall = named_to_wall() if last_resort_labels else []
     rows = []
     for label, e in (blobs.get("accounts") or {}).items():
         key = f"{e.get('email')}|{e.get('org_uuid')}"
@@ -2114,6 +2119,7 @@ def route_rows(
         last_seen = row.get("last_seen")
         canceled = bool(e.get("plan_canceled_at"))
         seven_day_reset = parse_iso(row.get("seven_day_reset"))
+        is_last = matches_any(label, last_resort_labels)
         rows.append(
             {
                 "label": label,
@@ -2122,7 +2128,8 @@ def route_rows(
                 "five_hour_limited": five_hour_limited,
                 "seven_day": effs["seven_day"],
                 "seven_day_resets_at": None if seven_day_reset is None else seven_day_reset.timestamp(),
-                "seven_day_cap": weekly_ceiling(label, to_wall),
+                "seven_day_cap": weekly_ceiling(label, last_resort_to_wall if is_last else to_wall),
+                "last_resort": is_last,
                 "fable": effs["fable"],
                 # A canceled plan routes like a dead login; renderers name it apart.
                 "expired": canceled or entry_needs_login(e, now_ts),
@@ -2370,11 +2377,91 @@ def run_to_wall_patterns() -> list[str]:
     return named_to_wall() + paced_patterns()
 
 
+def matches_any(label: str, patterns: list[str]) -> bool:
+    return any(fnmatch.fnmatchcase(label, pattern) for pattern in patterns)
+
+
 def weekly_ceiling(label: str, patterns: list[str]) -> float:
     """The weekly use at which LABEL stops taking work: its wall when PATTERNS name it."""
-    if any(fnmatch.fnmatchcase(label, pattern) for pattern in patterns):
-        return SESSION_HARD_LIMIT_PCT
-    return SEVEN_DAY_CAP_PCT
+    return SESSION_HARD_LIMIT_PCT if matches_any(label, patterns) else SEVEN_DAY_CAP_PCT
+
+
+# ── last resort ───────────────────────────────────────────────────────────
+# ACCOUNTS_LAST names accounts that take a session only once no other Claude account can: each is at
+# its five-hour or weekly wall, signed out or excluded. An account that is only past its paced share
+# of today still has quota, so it goes first. A reading that is missing or stale proves nothing and
+# keeps the last resort closed.
+
+
+def last_resort_patterns() -> list[str]:
+    """Label patterns from ACCOUNTS_LAST; empty when unset."""
+    raw = _read_conf_var("ACCOUNTS_LAST")
+    if raw is None:
+        # A busy machine can time that read out, and read as unset it would open the account to all work.
+        try:
+            lines = re.findall(r"^ACCOUNTS_LAST=[\"']?([^\"'\n#]*)", CONF_PATH.read_text(), re.MULTILINE)
+        except OSError:
+            lines = []
+        raw = lines[-1] if lines else ""
+    return raw.split()
+
+
+def is_last_resort(label: str) -> bool:
+    return matches_any(label, last_resort_patterns())
+
+
+@dataclass(frozen=True)
+class LastResort:
+    labels: frozenset[str]
+    # Every other account is out; whether a last-resort one can then take the session is OPEN.
+    others_out: bool
+    open: bool
+    why: str
+    # What new work is kept off: the last-resort accounts while closed. Once open, the others, since a
+    # Fable pick reads only the Fable window and would land on one that is at its wall.
+    held_back: frozenset[str]
+
+
+def can_take_session(row: dict) -> bool:
+    """Whether the router could place a general session on ROW: under the ceilings for receiving
+    work, or, with no account under them, short of the hard wall and of its own weekly stop."""
+    if row["expired"] or row.get("stale") or row["five_hour"] is None or row["seven_day"] is None:
+        return False
+    week_bar = min(HARD_WALL_PCT, row.get("seven_day_cap", SEVEN_DAY_CAP_PCT))
+    return takes_general_work(row) or (row["five_hour"] < HARD_WALL_PCT and row["seven_day"] < week_bar)
+
+
+def last_resort(rows: list[dict]) -> LastResort | None:
+    """Whether the last-resort accounts among ROWS, the whole board, are open; None with none."""
+    last = [row for row in rows if row.get("last_resort")]
+    if not last:
+        return None
+    labels = frozenset(row["label"] for row in last)
+    excluded = excluded_labels()
+    others = [
+        row for row in rows if row["label"] not in labels and row["label"] not in excluded and not row["expired"]
+    ]
+    unread = sorted(
+        row["label"] for row in others if row.get("stale") or row["five_hour"] is None or row["seven_day"] is None
+    )
+    with_quota = sorted(row["label"] for row in others if can_take_session(row))
+    ready = {row["label"] for row in last if row["label"] not in excluded and can_take_session(row)}
+    others_out = not with_quota and not unread
+    if with_quota:
+        why = f"{', '.join(with_quota)} still {'has' if len(with_quota) == 1 else 'have'} quota"
+    elif unread:
+        why = f"no fresh reading of {', '.join(unread)}"
+    elif ready:
+        why = "every other Claude account is at its wall, signed out or excluded"
+    else:
+        why = "the others are out, and so is it: at its own stop, signed out, excluded or not freshly read"
+    is_open = others_out and bool(ready)
+    held_back = frozenset(row["label"] for row in rows) - ready if is_open else labels
+    return LastResort(labels, others_out, is_open, why, held_back)
+
+
+def describe_last_resort(last: LastResort) -> str:
+    return f"last resort: {' '.join(sorted(last.labels))} — {'open' if last.open else 'closed'}: {last.why}"
 
 
 def load_token_vault() -> dict:
@@ -2971,7 +3058,8 @@ def pacing_today(rows: list[dict] | None = None, now: float | None = None) -> Pa
         paced = [
             row
             for row in rows
-            if any(fnmatch.fnmatchcase(row["label"], pattern) for pattern in patterns)
+            if matches_any(row["label"], patterns)
+            and not row.get("last_resort")
             and not row["expired"]
             and row["label"] not in excludes
         ] + codex_paced_rows(patterns, now)
@@ -2986,9 +3074,20 @@ def pacing_today(rows: list[dict] | None = None, now: float | None = None) -> Pa
                 row for row in rows
                 if row["label"] not in pace.labels and not row["expired"] and row["label"] not in excludes
             ]
+            # A last-resort account waits for the paced ones, so it never stands in for them here, and
+            # neither does an account whose stale reading keeps new work off it.
+            waits_last = any(row.get("last_resort") for row in rows)
+
+            def takes_now(row: dict) -> bool:
+                return takes_general_work(row) and not (waits_last and (row.get("last_resort") or row.get("stale")))
+
             # Judged on the Claude accounts alone: a Codex share left over cannot run a Claude session.
-            claude_open = any(pace.leads(row) for row in paced if not row["label"].startswith(CODEX_POOL_PREFIX))
-            if pace.problem is None and not claude_open and others and not any(takes_general_work(row) for row in others):
+            claude_open = any(
+                pace.takes(row["label"]) and takes_now(row)
+                for row in paced
+                if not row["label"].startswith(CODEX_POOL_PREFIX)
+            )
+            if pace.problem is None and not claude_open and others and not any(map(takes_now, others)):
                 pace = replace(pace, fallback=True)
             if ledger is not None and ledger.get("day") != updated["day"]:
                 with open(PACING_HISTORY_PATH, "a", opener=lambda path, flags: os.open(path, flags, 0o600)) as history:
@@ -3691,13 +3790,11 @@ def any_authenticated_profile(
     whether the app opens, because reading and resuming a session costs none."""
     blobs = load_blobs()
     accounts_map = blobs.get("accounts") or {}
-    avoid = set(avoid_labels or ()) | excluded_labels()
     now = time.time()
-    ranked = [
-        row["label"]
-        for row in route_rows(blobs, None, now)
-        if row["label"] not in avoid
-    ]
+    rows = route_rows(blobs, None, now)
+    last = last_resort(rows)
+    avoid = set(avoid_labels or ()) | excluded_labels() | (last.held_back if last else set())
+    ranked = [row["label"] for row in rows if row["label"] not in avoid]
     for label in ranked:
         candidate = accounts_map.get(label)
         if candidate is None:
@@ -3722,12 +3819,15 @@ def select_profile(
     force_label: str | None = None,
     depart_from: str | None = None,
     margin_pct: float = 0.0,
+    room_per_session: float = 0.0,
+    to_last_resort: bool = True,
 ) -> dict | None:
     """Pick a routable profile, confirming a stale candidate if nothing else
     qualifies. The first pass is network-free; the retry only happens when
     staleness alone is what left no candidate. DEPART_FROM moves a session off
     that account to handoff_target's pick, made under the same lock as the
-    lease, so sessions leaving a wall together each see the ones moved before."""
+    lease, so sessions leaving a wall together each see the ones moved before.
+    TO_LAST_RESORT=False keeps a session that needs no turn off an open last resort."""
     effective_avoid = set(avoid_labels or ())
     ignore_policy = False
     effective_force_label = force_label
@@ -3740,6 +3840,8 @@ def select_profile(
         ignore_policy=ignore_policy,
         depart_from=depart_from,
         margin_pct=margin_pct,
+        room_per_session=room_per_session,
+        to_last_resort=to_last_resort,
     )
     if (
         picked is not None
@@ -3756,6 +3858,7 @@ def select_profile(
             lease_pid=lease_pid,
             force_label=effective_force_label,
             ignore_policy=ignore_policy,
+            to_last_resort=to_last_resort,
         )
     if picked is not None or ((force_label is not None or depart_from is not None) and not ignore_policy):
         return picked
@@ -3771,6 +3874,7 @@ def select_profile(
         lease_pid=lease_pid,
         force_label=effective_force_label,
         ignore_policy=ignore_policy,
+        to_last_resort=to_last_resort,
     )
 
 
@@ -3784,6 +3888,8 @@ def _select_profile_once(
     ignore_policy: bool = False,
     depart_from: str | None = None,
     margin_pct: float = 0.0,
+    room_per_session: float = 0.0,
+    to_last_resort: bool = True,
 ) -> dict | None:
     avoid_labels = avoid_labels or set()
     with locked():
@@ -3794,17 +3900,19 @@ def _select_profile_once(
             pin = None
             force_pin = False
         elif depart_from is not None:
-            force_label = handoff_target(depart_from, require_fable=require_fable, margin_pct=margin_pct)
+            force_label = handoff_target(
+                depart_from,
+                require_fable=require_fable,
+                margin_pct=margin_pct,
+                room_per_session=room_per_session,
+            )
             if force_label is None:
                 return None
         if force_label is not None:
             pin = force_label
             force_pin = True
-        rows = [
-            row
-            for row in route_rows(blobs, None, time.time())
-            if row["label"] not in blocked_labels
-        ]
+        board = route_rows(blobs, None, time.time())
+        rows = [row for row in board if row["label"] not in blocked_labels]
         if prefer_fable is None:
             prefer_fable = require_fable or (
                 not ignore_policy and mode.get("mode") == "fable"
@@ -3822,10 +3930,14 @@ def _select_profile_once(
         )
         if prefer_fable and not require_fable:
             rows = _fable_first(rows, order)
-        excludes = excluded_labels() | avoid_labels | pacing_excludes(pace)
+        kept_off = excluded_labels() | avoid_labels | pacing_excludes(pace)
         accounts_map = blobs.get("accounts") or {}
         dirty = False
         while True:
+            last = last_resort(board)
+            excludes = kept_off
+            if last is not None:
+                excludes = kept_off | (last.held_back if to_last_resort else last.labels)
             picked = pick_profile_route(
                 rows,
                 excludes,
@@ -3870,6 +3982,7 @@ def _select_profile_once(
                 }
             if verdict == "dead":
                 dirty = True
+                board = [{**row, "expired": True} if row["label"] == picked else row for row in board]
             rows = [row for row in rows if row["label"] != picked]
         if dirty:
             save_blobs(blobs)
@@ -4028,7 +4141,11 @@ def handoff_target(
     *,
     require_fable: bool,
     margin_pct: float = 0.0,
+    room_per_session: float = 0.0,
 ) -> str | None:
+    """Where a session on CURRENT_LABEL moves when it is not yet at a wall; None to stay. Never a
+    last-resort account, which is for a session that has nowhere else to run. ROOM_PER_SESSION asks
+    for that many points of room for each session the target would then hold."""
     try:
         blobs = load_blobs()
         mode, pin, force_pin = _route_preferences()
@@ -4046,11 +4163,16 @@ def handoff_target(
             sessions=sessions,
         )
         excludes = excluded_labels() | pacing_excludes(pace)
+        last = last_resort(rows)
+        if last is not None:
+            excludes = excludes | last.labels
         current = next(
             (row for row in rows if row["label"] == current_label),
             None,
         )
-        if (
+        if room_per_session > 0.0:
+            rows = [row for row in rows if crowding(row, sessions) * room_per_session <= 1.0]
+        elif (
             require_fable
             and pin is None
             and _profile_row_eligible(
@@ -4110,6 +4232,17 @@ def handoff_target(
         return None
 
 
+def last_resort_return_due(label: str) -> bool:
+    """Whether LABEL is a last-resort account and another account can take a session again."""
+    try:
+        if not is_last_resort(label):
+            return False
+        last = last_resort(route_rows(load_blobs(), label, time.time()))
+        return last is not None and not last.others_out
+    except Exception:
+        return False
+
+
 def rehome_wanted(label: str) -> bool:
     """Whether a session on LABEL whose prompt cache has gone cold should move: LABEL is excluded, its
     login or plan is dead, or it is paced and past its share of today. Another account opening up
@@ -4156,6 +4289,10 @@ RATE_CAP_PCT = 80.0
 # Five-hour and weekly points of room per live session below which a paced account stops leading.
 SPILL_ROOM_PER_SESSION = 1.0
 SEVEN_DAY_CAP_PCT = 90.0
+# A lane goes back from a last-resort account only where it and every session already there would have
+# this many points of room each: a fresh five-hour window takes 26, and one that is filling takes none,
+# so a lane is not sent back to a wall it would leave again within minutes.
+RETURN_ROOM_PER_SESSION = 3.0
 # Above this on either axis an account is genuinely walled and never a
 # last-resort pick.
 HARD_WALL_PCT = 97.0
@@ -4249,14 +4386,14 @@ def cmd_auto(_args) -> None:
     """Route each new session to the freshest account; running ones stay where they are."""
     blobs = load_blobs()
     blocked_labels = sync_profile_credentials(blobs, persist=False)
-    rows = [
-        row for row in route_rows(blobs, None, time.time()) if row["label"] not in blocked_labels
-    ]
+    board = route_rows(blobs, None, time.time())
+    last = last_resort(board)
+    rows = [row for row in board if row["label"] not in blocked_labels]
     pace = pacing_today(rows)
     sessions = lease_counts(load_session_leases())
     pick = pick_profile_route(
         rank_profile_rows(rows, pace=pace, sessions=sessions),
-        excluded_labels() | pacing_excludes(pace),
+        excluded_labels() | pacing_excludes(pace) | (last.held_back if last else set()),
         None,
         sessions=sessions,
     )
@@ -4269,11 +4406,11 @@ def cmd_fable(_args) -> None:
     """Run supervised sessions on Fable while Fable headroom is available."""
     blobs = load_blobs()
     blocked_labels = sync_profile_credentials(blobs, persist=False)
-    rows = [
-        row for row in route_rows(blobs, None, time.time()) if row["label"] not in blocked_labels
-    ]
+    board = route_rows(blobs, None, time.time())
+    last = last_resort(board)
+    rows = [row for row in board if row["label"] not in blocked_labels]
     pace = pacing_today(rows)
-    excludes = excluded_labels() | pacing_excludes(pace)
+    excludes = excluded_labels() | pacing_excludes(pace) | (last.held_back if last else set())
     order = route_order()
     rows = in_route_order(rows, order)
     sessions = lease_counts(load_session_leases())
@@ -4426,29 +4563,29 @@ def cmd_schedule(args) -> None:
     print(f"now {now.strftime('%a %H:%M %Z')}: {shown}")
 
 
-def _status_board() -> tuple[list[dict], Pace | None, list[str]]:
+def _status_board() -> tuple[list[dict], Pace | None, list[str], LastResort | None]:
     """The board `accounts status` reads, in route order with the paced accounts that lead in
-    front; today's pace; and the route order."""
+    front; today's pace; the route order; and the last-resort accounts' state."""
     with locked():
         blobs = load_blobs()
         capture_live_to_blobs(blobs)
         blocked_labels = sync_profile_credentials(blobs, persist=True)
     order = route_order()
-    rows = in_route_order(
-        [row for row in route_rows(blobs, None, time.time()) if row["label"] not in blocked_labels],
-        order,
-    )
+    board = route_rows(blobs, None, time.time())
+    rows = in_route_order([row for row in board if row["label"] not in blocked_labels], order)
     pace = pacing_today(rows)
     if pace is not None:
         rows = paced_first(rows, pace, lease_counts(load_session_leases()))
-    return rows, pace, order
+    return rows, pace, order, last_resort(board)
 
 
-def _next_routes(rows: list[dict], pace: Pace | None, order: list[str]) -> tuple[str, str | None, str | None]:
+def _next_routes(
+    rows: list[dict], pace: Pace | None, order: list[str], last: LastResort | None
+) -> tuple[str, str | None, str | None]:
     """The routing mode as status names it, and the accounts it gives general and Fable work next."""
     mode = load_mode()
     sessions = lease_counts(load_session_leases())
-    excludes = excluded_labels() | pacing_excludes(pace)
+    excludes = excluded_labels() | pacing_excludes(pace) | (last.held_back if last else set())
     ordered = rows
     pin = None
     force_pin = False
@@ -4486,8 +4623,8 @@ def pool_flag(key: str, pace: Pace | None) -> str:
 
 
 def cmd_status(_args) -> None:
-    rows, pace, order = _status_board()
-    tag, next_general, next_fable = _next_routes(rows, pace, order)
+    rows, pace, order, last = _status_board()
+    tag, next_general, next_fable = _next_routes(rows, pace, order, last)
     print(
         f"mode: {tag}   prefer: {lead_preference()}   general: {next_general or '(none free)'}"
         f"   fable: {next_fable or '(none free)'}"
@@ -4495,6 +4632,8 @@ def cmd_status(_args) -> None:
     print(f"order: {describe_route_order(order)}")
     if named_to_wall():
         print(f"to wall: {' '.join(named_to_wall())} — take work to 100% of the week; other unpaced accounts stop at 90%")
+    if last is not None:
+        print(describe_last_resort(last))
     codex_rows = []
     if pace is not None:
         print(describe_pace(pace, paced_patterns()))
@@ -4528,10 +4667,12 @@ def _short_of_walls(row: dict) -> bool:
     return all(pct is None or pct < 100 for pct in (row["five_hour"], row["seven_day"]))
 
 
-def _claude_lead(rows: list[dict], pace: Pace | None, order: list[str]) -> str | None:
+def _claude_lead(
+    rows: list[dict], pace: Pace | None, order: list[str], last: LastResort | None
+) -> str | None:
     """The general route if it has room: the board already puts the paced accounts that can take
     work first and leaves out the ones paced out."""
-    _, general, _ = _next_routes(rows, pace, order)
+    _, general, _ = _next_routes(rows, pace, order, last)
     row = next((row for row in rows if row["label"] == general), None)
     if row is not None and _short_of_walls(row):
         return f"claude {general}"
@@ -4552,18 +4693,18 @@ def _codex_lead(codex_rows: list[dict], pace: Pace | None) -> str | None:
     return None if codex is None else f"codex {codex}"
 
 
-def new_work_lead(rows: list[dict], pace: Pace | None, order: list[str]) -> str:
+def new_work_lead(rows: list[dict], pace: Pace | None, order: list[str], last: LastResort | None) -> str:
     """Where new work on this machine goes now. auto: the paced lead while the pool has budget,
     else Claude, else Codex. codex or claude: that kind first, the other only when it has no
     account that can take the work."""
     codex_rows = [] if pace is None else codex_paced_rows(paced_patterns(), time.time())
     preference = lead_preference()
     if preference == "codex":
-        lead = _codex_lead(codex_rows, pace) or _claude_lead(rows, pace, order)
+        lead = _codex_lead(codex_rows, pace) or _claude_lead(rows, pace, order, last)
     elif preference == "claude":
-        lead = _claude_lead(rows, pace, order) or _codex_lead(codex_rows, pace)
+        lead = _claude_lead(rows, pace, order, last) or _codex_lead(codex_rows, pace)
     else:
-        lead = paced_lead(rows, codex_rows, pace) or _claude_lead(rows, pace, order) or _codex_lead(codex_rows, pace)
+        lead = paced_lead(rows, codex_rows, pace) or _claude_lead(rows, pace, order, last) or _codex_lead(codex_rows, pace)
     return lead or "none"
 
 
