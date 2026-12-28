@@ -227,7 +227,8 @@ ACCOUNTS_ROUTE_ORDER="acme-max*"
   per live session under the 97% hard wall, as it does without the order.
 - **Fable.** A Fable session goes to the first group with Fable headroom, lowest
   Fable use first within it, and Fable mode's preference ranks the same way.
-- **A running session is never moved because an earlier group has room.** It
+- **A running session is never moved because an earlier group has room**, but for
+  a lane on a [last-resort account](#an-account-used-only-when-the-others-are-out). It
   moves only at its departure wall, its Fable wall or a pin, or once its prompt
   cache has gone cold on an account that is out for the day (below). Once the
   first group is spent and work spills to the next, sessions there stay until
@@ -459,6 +460,60 @@ fully".
 ```bash
 ACCOUNTS_RUN_TO_WALL="acme-max-1 acme-team-1-codex"
 ```
+
+## An account used only when the others are out
+
+`ACCOUNTS_LAST` names, as label patterns, the accounts a session is placed on
+only when no other Claude account can take it, such as one another machine
+also spends:
+
+```bash
+ACCOUNTS_LAST="acme-max-3"
+```
+
+Andrew, 2026-12-27 3:38pm PST: "make sure that it's only used after the team
+accounts are fully drained. As soon as the team accounts are back to be able to
+be used (when their 5-hour reset timer is lifted), it should automatically switch
+back to the team accounts."
+
+- **It opens** once every other account is out: signed out, excluded, or at its
+  wall, which is 97% of the five-hour window or its own weekly stop. A paced
+  account past its share of the day still has quota, so it takes the work first,
+  and so does one between the 80% ceiling and 97%. The setting outranks
+  `ACCOUNTS_ROUTE_ORDER`, and `accounts lead` follows it. A forced pin
+  (`accounts set`) outranks the setting.
+- **A reading that is missing or over 3 hours old keeps it closed**, since it does
+  not show the other account is out. So does a conf file that could not be sourced
+  in time: the line is then read from the file's text, which takes a plain
+  `ACCOUNTS_LAST="..."`.
+- **It keeps the ordinary stop:** no new work past 90% of its week unless
+  `ACCOUNTS_RUN_TO_WALL` names it. Being paced does not lift that.
+- **Only a session that needs a turn goes there.** One at its wall between turns,
+  with no message queued and no subagent or Workflow running, stays open where it
+  is, and is not held either: its next turn moves it. A session leaving at the 90%
+  departure wall goes only to another ordinary account; without one it runs on to
+  its wall.
+- **It closes the moment another account can take a session**, and new sessions go
+  there. A lane (`PHOTON_HANDOFF_DIR` set) running on it goes back by itself once
+  its turn has ended and it has no message queued and no background shell, subagent
+  or Workflow running. That is the one move made only because an account opened up.
+  A lane that has reported stays, since it needs no more turns, and so does a
+  session outside a lane.
+- **A lane goes back only to an account with 3 points of room for it and for each
+  session already there**, placed under the lease lock like any handoff. A fresh
+  five-hour window takes 26, spread over the accounts that opened, and one that is
+  filling up takes none, so a lane is not sent to a wall it would leave again within
+  minutes. One with nowhere to go asks again every minute. After going back it can
+  return to the last resort only once every other account is out again.
+- **It goes back by a fresh start** from its `brief.md`, since a session that ran on
+  a Max account is never copied to a team ([below](#being-told-the-session-was-moved)).
+  Resuming the team's original transcript instead would rebuild the whole old
+  conversation and still lack everything since the move. The router cannot ask for
+  a note as it moves a lane, so it asks on arrival: the first message on the last
+  resort tells the lane to bring `progress.md` up to date before it ends any turn.
+- `accounts status` prints one line, for example
+  `last resort: acme-max-3 — closed: acme-team-1 still has quota`. The
+  `✓ best next` marker on the older account table does not follow the setting.
 
 ## Naming this machine
 

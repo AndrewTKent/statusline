@@ -5781,7 +5781,7 @@ class TestLastResortMoves:
 
     @pytest.fixture
     def supervise(self, monkeypatch, tmp_path):
-        def run(rows, *, lane=True, report=None, shells=(), room=True, at_wall=False, last="first", rejected=False):
+        def run(rows, *, lane=True, report=None, shells=(), workflows=(), room=True, at_wall=False, last="first", rejected=False):
             session_id = str(uuid.uuid4())
             launches, handoffs, _polls = _fallback_harness(
                 monkeypatch, session_id, {"mode": "auto", "label": None}, ticks=4
@@ -5824,6 +5824,9 @@ class TestLastResortMoves:
             monkeypatch.setattr(router, "hold_for_route", lambda *_a: pytest.fail("held"))
             monkeypatch.setattr(router, "session_transcript_path", lambda _s: transcript)
             monkeypatch.setattr(router, "background_shells", lambda _pid: list(shells))
+            monkeypatch.setattr(router, "in_flight_workflows", lambda _s: list(workflows))
+            # Any other planned move goes ahead over a Workflow once this has passed; this one never does.
+            monkeypatch.setattr(router, "handoff_grace_s", lambda: 0.0)
             monkeypatch.setattr(router, "copy_session", lambda *_: "a-copy")
             monkeypatch.setattr(
                 router, "read_router_state", lambda _p: {"session_id": session_id, "model": "Opus 5"}
@@ -5847,12 +5850,13 @@ class TestLastResortMoves:
         [
             ([TURN_ENDED, MID_TURN], {}),
             ([ANSWER, TURN_ENDED], {"shells": [{"pid": 7, "task": "t", "output": "/o"}]}),
+            ([ANSWER, TURN_ENDED], {"workflows": [{"run_id": "r", "script_path": "/s"}]}),
             ([ANSWER, TURN_ENDED], {"lane": False}),
             ([ANSWER, TURN_ENDED], {"report": "status: done\n"}),
             ([ANSWER, TURN_ENDED], {"room": False}),
             ([ANSWER, TURN_ENDED], {"last": "second"}),
         ],
-        ids=["mid-turn", "shell-running", "not-a-lane", "reported", "no-room", "on-an-ordinary-account"],
+        ids=["mid-turn", "shell-running", "workflow-in-flight", "not-a-lane", "reported", "no-room", "on-an-ordinary-account"],
     )
     def test_anything_else_stays_where_it_is(self, supervise, rows, options):
         launched, _asked = supervise(rows, **options)

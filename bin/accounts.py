@@ -4163,9 +4163,6 @@ def handoff_target(
             sessions=sessions,
         )
         excludes = excluded_labels() | pacing_excludes(pace)
-        last = last_resort(rows)
-        if last is not None:
-            excludes = excludes | last.labels
         current = next(
             (row for row in rows if row["label"] == current_label),
             None,
@@ -4202,6 +4199,7 @@ def handoff_target(
         # The first group with an account that can take the session decides, unless that
         # account buys too little runway; then a later group gets its turn. Paced accounts
         # short of today's share, with room for the sessions they hold, come before every group.
+        # A last-resort account is in the group after these, which is never offered here.
         lead = {
             row["label"] for row in rows if pace is not None and not require_fable and leads_now(pace, row, sessions)
         }
