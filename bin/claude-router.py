@@ -89,9 +89,10 @@ COPY_TIMEOUT_S = 120
 QUIET_MOVE_RETRY_S = 1800.0
 LAST_RESORT_ASK = (
     " {label} is this machine's last-resort account: once another account can take work again, the"
-    " next turn that ends with nothing running moves this lane there, started fresh from brief.md"
-    " with nothing of this conversation. So before you end any turn, bring progress.md in"
-    " {handoff_dir} up to date: what is done, what was ruled out and why, the decisions, the next step."
+    " next turn that ends with nothing running moves this lane there. Unless it can be copied there,"
+    " it starts fresh from brief.md with nothing of this conversation. So before you end any turn,"
+    " bring progress.md in {handoff_dir} up to date: what is done, what was ruled out and why, the"
+    " decisions, the next step."
 )
 # How long a session at rest waits before the board is asked again for an account to move it to.
 REST_RETRY_S = 60.0
@@ -779,8 +780,8 @@ def session_owners(session_id: str) -> list[tuple[str, str]] | None:
 
 
 def may_copy(owners: list[tuple[str, str]] | None, target_org: str) -> bool:
-    """A session is copied within its own organization, and from a team to a Max account; one
-    that ever ran on a Max account is never copied to a team."""
+    """A session is copied within its own organization, and to a Max account from any team or Max
+    account this machine knows; one that ever ran on a Max account is never copied to a team."""
     if not owners or not target_org:
         return False
     org_types = {
@@ -790,7 +791,7 @@ def may_copy(owners: list[tuple[str, str]] | None, target_org: str) -> bool:
     others = {org for _, org in owners} - {target_org}
     return not others or (
         org_types.get(target_org) == "claude_max"
-        and all(org_types.get(org) == "claude_team" for org in others)
+        and all(org_types.get(org) in {"claude_team", "claude_max"} for org in others)
     )
 
 

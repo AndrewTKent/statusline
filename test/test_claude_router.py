@@ -5508,9 +5508,18 @@ class TestAnAccountMove:
     def test_between_two_teams_starts_fresh(self, resume):
         self.assert_fresh(resume(OTHER_TEAM, {OLD: [owned_by(TEAM)]}))
 
-    @pytest.mark.parametrize("target", [TEAM, OTHER_MAX])
-    def test_off_a_max_account_starts_fresh(self, resume, target):
-        self.assert_fresh(resume(target, {OLD: [owned_by(MAX)]}))
+    def test_between_two_max_accounts_is_a_copy(self, resume):
+        self.assert_copied(resume(OTHER_MAX, {OLD: [owned_by(MAX)]}))
+
+    def test_outside_a_lane_between_two_max_accounts_is_a_copy(self, resume, monkeypatch):
+        monkeypatch.delenv("PHOTON_HANDOFF_DIR")
+        self.assert_copied(resume(OTHER_MAX, {OLD: [owned_by(MAX)]}))
+
+    def test_from_a_max_to_a_team_account_starts_fresh(self, resume):
+        self.assert_fresh(resume(TEAM, {OLD: [owned_by(MAX)]}))
+
+    def test_from_an_account_this_machine_does_not_hold_starts_fresh(self, resume):
+        self.assert_fresh(resume(MAX, {OLD: [owned_by("org-gone")]}))
 
     def test_a_team_session_that_ran_on_max_in_between_starts_fresh(self, resume):
         self.assert_fresh(resume(TEAM, {OLD: [owned_by(TEAM), owned_by(MAX), owned_by(TEAM)]}))
