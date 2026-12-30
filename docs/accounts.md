@@ -505,8 +505,9 @@ back to the team accounts."
   filling up takes none, so a lane is not sent to a wall it would leave again within
   minutes. One with nowhere to go asks again every minute. After going back it can
   return to the last resort only once every other account is out again.
-- **It goes back by a fresh start** from its `brief.md`, since a session that ran on
-  a Max account is never copied to a team ([below](#being-told-the-session-was-moved)).
+- **It goes back by the rule of any move** ([below](#being-told-the-session-was-moved)):
+  as a copy to a Max account, and by a fresh start from its `brief.md` to a team
+  account, since a session that ran on a Max account is never copied to a team.
   Resuming the team's original transcript instead would rebuild the whole old
   conversation and still lack everything since the move. The router cannot ask for
   a note as it moves a lane, so it asks on arrival: the first message on the last
@@ -748,13 +749,18 @@ from, and compares their organizations, never account names, with the target's:
 |---|---|
 | To the account that owns it now | resumes as it is |
 | Within one organization | goes on as a copy under a new session id |
-| From a team to a Max account | goes on as a copy |
+| From a team or another Max account to a Max account | goes on as a copy |
 | Any other, or an owner that cannot be read | a lane (`PHOTON_HANDOFF_DIR` set) starts fresh from its `brief.md`, told to read its notes, `git log` and `git status` first; any other session shows Claude Code's question |
 
 A session that ever ran on a Max account is therefore never copied to a team. The
 original transcript is left as it was, and the first message says that every agent
 and Workflow the session was running is dead. A copy that fails shows the question.
 A lane that starts fresh after it has reported is told so and waits, without its brief.
+
+A copy to another organization needs every organization that owned the session to
+still have an account on this machine. `accounts forget` and `move` drop the
+account before its sessions reroute, so a session on a removed Max account is not
+copied.
 
 The stop ends the Claude process alone. Claude Code's own exit, on the SIGTERM a
 graceful stop sends, kills every background shell the session started, builds
